@@ -1,0 +1,89 @@
+version: 1
+name: cursor-dev-sandbox
+description: >
+  Unmatched tools are allowed. When several rules match, the most severe
+  action wins. An allow rule cannot override a deny; narrow the deny match.
+
+defaults:
+  on_match_miss:
+    tools_call: allow
+    resources_read: allow
+    prompts_get: allow
+    sampling: allow
+    other: allow
+  on_invalid_message: deny
+  secret_scan:
+    enabled: true
+    scope: trace_and_wire
+    classes:
+      - aws_access_key
+      - github_pat
+      - slack_token
+      - private_key
+      - jwt
+      - bearer_token
+
+rules:
+  - id: deny-shell
+    reason: Arbitrary shell execution is blocked. git status is excluded in this match.
+    phase: request
+    action: deny
+    match:
+      method: tools/call
+      tool:
+        in: [shell, bash, run_terminal_cmd, exec_command]
+      arguments:
+        command:
+          not:
+            regex: '^git status\s*$'
+
+  - id: deny-dotenv-path
+    reason: Reading raw .env files is blocked.
+    phase: request
+    action: deny
+    match:
+      method: tools/call
+      any:
+        - arguments:
+            path:
+              regex: '(^|/)\.env(\..+)?$'
+        - arguments:
+            uri:
+              regex: '(^|/)\.env(\..+)?$'
+
+  - id: deny-dotenv-uri
+    reason: Reading raw .env resources is blocked.
+    phase: request
+    action: deny
+    match:
+      method: resources/read
+      uri:
+        regex: '(^|/)\.env(\..+)?($|\?)'
+
+  - id: approve-remote-write
+    reason: Deletes and remote publishes wait for a local approval.
+    phase: request
+    action: approve
+    match:
+      method: tools/call
+      tool:
+        in: [delete_file, git_push, gh_pr_merge]
+    approve:
+      timeout_ms: 120000
+      on_timeout: deny
+
+  - id: redact-github-token-arg
+    reason: GitHub token arguments are replaced before the server sees them.
+    phase: request
+    action: redact
+    match:
+      method: tools/call
+      tool:
+        glob: 'github_*'
+      arguments:
+        token:
+          exists: true
+    redact:
+      - path: $.arguments.token
+        class: github_pat
+        replacement: '[REDACTED:github_pat]'
