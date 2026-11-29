@@ -15,6 +15,7 @@ import (
 	"github.com/nileshmishra/flightgate/core/proxy"
 	"github.com/nileshmishra/flightgate/core/replay"
 	"github.com/nileshmishra/flightgate/core/trace"
+	"github.com/nileshmishra/flightgate/core/transport"
 )
 
 const version = "0.1.0"
@@ -58,7 +59,7 @@ func usage(w io.Writer) {
 	fmt.Fprintf(w, `flightgate %s
 local MCP policy firewall and replay debugger
 
-  flightgate proxy --policy policy.yaml [--db PATH] -- server-command [args...]
+  flightgate proxy --policy policy.yaml [--db PATH] [--transport stdio|http] [--listen 127.0.0.1:8080] [--path /mcp] [--sse] -- server-command [args...]
   flightgate policy check --policy policy.yaml
   flightgate approve [--db PATH] ID
   flightgate deny [--db PATH] ID
@@ -81,12 +82,28 @@ func cmdProxy(args []string, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	policyPath := fs.String("policy", "", "path to policy.yaml")
 	dbPath := fs.String("db", defaultDB(), "sqlite database path")
+	transportName := fs.String("transport", "stdio", "client transport: stdio or http")
+	listen := fs.String("listen", "127.0.0.1:8080", "loopback address for --transport http")
+	mcpPath := fs.String("path", "/mcp", "HTTP path of the MCP endpoint")
+	sse := fs.Bool("sse", true, "enable GET SSE when --transport http")
 	if err := fs.Parse(flagArgs); err != nil {
 		return 2
 	}
 	if *policyPath == "" {
 		fmt.Fprintln(stderr, "--policy is required")
 		return 2
+	}
+	switch *transportName {
+	case "stdio", "http":
+	default:
+		fmt.Fprintln(stderr, "--transport must be stdio or http")
+		return 2
+	}
+	if *transportName == "http" {
+		if _, err := transport.NormalizeListen(*listen); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
 	}
 	pol, raw, err := policy.LoadFile(*policyPath)
 	if err != nil {
@@ -102,17 +119,27 @@ func cmdProxy(args []string, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	logger := log.New(stderr, "flightgate ", log.LstdFlags)
-	err = proxy.Run(ctx, proxy.Config{
+	cfg := proxy.Config{
 		Policy:       pol,
 		PolicyPath:   *policyPath,
 		PolicyHash:   policy.Hash(raw),
 		Store:        store,
 		Version:      version,
-		ClientIn:     os.Stdin,
-		ClientOut:    os.Stdout,
 		UpstreamArgs: cmd,
 		Log:          logger,
-	})
+	}
+	if *transportName == "http" {
+		err = proxy.ListenAndServe(ctx, proxy.HTTPConfig{
+			Config: cfg,
+			Listen: *listen,
+			Path:   *mcpPath,
+			SSE:    *sse,
+		})
+	} else {
+		cfg.ClientIn = os.Stdin
+		cfg.ClientOut = os.Stdout
+		err = proxy.Run(ctx, cfg)
+	}
 	if err != nil && ctx.Err() == nil {
 		fmt.Fprintln(stderr, err)
 		return 1

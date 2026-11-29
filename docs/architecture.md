@@ -30,7 +30,7 @@ flightgate/
     redact/                      detectors and JSON-path replacement
     policy/                      YAML loader and severity evaluator
     trace/                       SQLite, migrations, append/read
-    transport/                   stdio newline frames
+    transport/                   stdio frames and HTTP origin checks
     replay/                      seq playback and id rewrite
     proxy/                       the pipeline
     spi/                         Extension.Tighten, the only Pro import
@@ -72,7 +72,11 @@ The commit happens before the forward. A killed proxy still shows the call that 
 
 Proxy mode writes protocol frames to stdout and nothing else. Logs go to stderr. Child stderr is passed through a best-effort secret scan and then to FlightGate's stderr. It is not inserted into SQLite. Tool failures already arrive as JSON-RPC.
 
-Streamable HTTP is not implemented. It should be another reader and writer of the same frames, not a second policy engine. The session row's `transport` column is `stdio` today and already has room for `streamable-http`.
+Streamable HTTP is the other client transport. It is another reader and writer of the same frames, not a second policy engine. The session row's `transport` column is `stdio` or `streamable-http`.
+
+`flightgate proxy --transport http` listens on a loopback address (default `127.0.0.1:8080`) and serves one endpoint (default `/mcp`). The upstream server is still the stdio child after `--`. POST submits one JSON-RPC message. A notification or a client response returns `202 Accepted` with an empty body. A request returns `application/json`, or `text/event-stream` when the client accepts only SSE. GET opens that SSE stream for server-initiated messages. `--sse=false` makes GET return `405`. DELETE ends the MCP session.
+
+A non-loopback bind is rejected. A present `Origin` must be `http` or `https` on `localhost`, `127.0.0.1`, or `::1`; anything else is `403`, which stops a DNS-rebinding page from calling the listener. An absent Origin is accepted so curl and MCP clients keep working. `Mcp-Session-Id` is the trace session id. It is returned on `initialize` and required after that. A missing id is `400`, an unknown id is `404`, and a second `initialize` while a session is open is `409`. Deny, approve, redact, secret scanning, and the SQLite append all run in the same step stdio uses, before any byte is forwarded. Playback reads that log unchanged.
 
 ### Correlation
 
@@ -173,7 +177,7 @@ Gated methods that match nothing record a default allow (or whatever `on_match_m
 ## CLI
 
 ```text
-flightgate proxy --policy policy.yaml [--db PATH] -- server-command [args...]
+flightgate proxy --policy policy.yaml [--db PATH] [--transport stdio|http] [--listen 127.0.0.1:8080] [--path /mcp] [--sse] -- server-command [args...]
 flightgate policy check --policy policy.yaml
 flightgate approve [--db PATH] ID
 flightgate deny [--db PATH] ID

@@ -1,6 +1,6 @@
-// Package proxy is the stdio pipeline. It evaluates policy, commits a redacted
-// trace row, then forwards the frame or answers with a local JSON-RPC error.
-// Stdout of a proxy process is reserved for MCP frames.
+// Package proxy is the policy pipeline for stdio and Streamable HTTP.
+// It evaluates policy, commits a redacted trace row, then forwards the frame
+// or answers with a local JSON-RPC error. Stdio reserves stdout for MCP frames.
 package proxy
 
 import (
@@ -40,7 +40,16 @@ type Config struct {
 	Log          *log.Logger
 	ApprovePoll  time.Duration
 	Extensions   []spi.Extension
+	// Transport is stored on the session row. Empty means stdio.
+	Transport string
 }
+
+const (
+	// TransportStdio is the newline JSON-RPC transport.
+	TransportStdio = "stdio"
+	// TransportHTTP is Streamable HTTP on a single MCP endpoint.
+	TransportHTTP = "streamable-http"
+)
 
 // Run proxies one session until both sides close or ctx is cancelled.
 func Run(ctx context.Context, cfg Config) error {
@@ -105,34 +114,14 @@ func runCommand(ctx context.Context, cfg Config) error {
 }
 
 func runIO(ctx context.Context, cfg Config, onClientEOF func()) error {
-	argsJSON := "[]"
-	command := ""
-	if len(cfg.UpstreamArgs) > 0 {
-		command = cfg.UpstreamArgs[0]
-		argsJSON = redactArgList(cfg.UpstreamArgs, cfg.Policy.Defaults.SecretScan.Classes)
-	}
-	sessionID, err := cfg.Store.StartSession(trace.SessionStart{
-		Transport:    "stdio",
-		Command:      command,
-		ArgsRedacted: argsJSON,
-		PolicyHash:   cfg.PolicyHash,
-		PolicyPath:   cfg.PolicyPath,
-		Version:      cfg.Version,
-	})
+	p, err := openProxy(cfg)
 	if err != nil {
 		return err
-	}
-	p := &Proxy{
-		cfg:         cfg,
-		sessionID:   sessionID,
-		inflight:    map[string]flight{},
-		clientOut:   &lockedWriter{w: cfg.ClientOut},
-		upstreamOut: &lockedWriter{w: cfg.UpstreamOut},
 	}
 	var exitCode *int
 	reason := "client_close"
 	defer func() {
-		_ = cfg.Store.EndSession(sessionID, reason, exitCode)
+		_ = cfg.Store.EndSession(p.sessionID, reason, exitCode)
 	}()
 
 	type done struct {
@@ -165,6 +154,53 @@ func runIO(ctx context.Context, cfg Config, onClientEOF func()) error {
 		}
 	}
 	return nil
+}
+
+func openProxy(cfg Config) (*Proxy, error) {
+	if cfg.Policy == nil || cfg.Store == nil {
+		return nil, fmt.Errorf("proxy config is incomplete")
+	}
+	if cfg.Log == nil {
+		cfg.Log = log.New(io.Discard, "", 0)
+	}
+	if cfg.ApprovePoll <= 0 {
+		cfg.ApprovePoll = 200 * time.Millisecond
+	}
+	if cfg.Version == "" {
+		cfg.Version = "0.1.0"
+	}
+	if cfg.Transport == "" {
+		cfg.Transport = TransportStdio
+	}
+	argsJSON := "[]"
+	command := ""
+	if len(cfg.UpstreamArgs) > 0 {
+		command = cfg.UpstreamArgs[0]
+		argsJSON = redactArgList(cfg.UpstreamArgs, cfg.Policy.Defaults.SecretScan.Classes)
+	}
+	sessionID, err := cfg.Store.StartSession(trace.SessionStart{
+		Transport:    cfg.Transport,
+		Command:      command,
+		ArgsRedacted: argsJSON,
+		PolicyHash:   cfg.PolicyHash,
+		PolicyPath:   cfg.PolicyPath,
+		Version:      cfg.Version,
+	})
+	if err != nil {
+		return nil, err
+	}
+	p := &Proxy{
+		cfg:       cfg,
+		sessionID: sessionID,
+		inflight:  map[string]flight{},
+	}
+	if cfg.ClientOut != nil {
+		p.clientOut = &lockedWriter{w: cfg.ClientOut}
+	}
+	if cfg.UpstreamOut != nil {
+		p.upstreamOut = &lockedWriter{w: cfg.UpstreamOut}
+	}
+	return p, nil
 }
 
 // Proxy is one running session.
@@ -218,7 +254,44 @@ func (p *Proxy) pump(ctx context.Context, origin string, in io.Reader, dest *loc
 	}
 }
 
+// outcome is what step decided. The caller writes reply to the origin and
+// forward to the other side. Both are already redacted.
+type outcome struct {
+	forward []byte
+	reply   []byte
+	parsed  bool
+	kind    protocol.Kind
+	method  string
+	idKey   string
+}
+
 func (p *Proxy) handle(ctx context.Context, origin string, frame []byte, dest *lockedWriter) error {
+	out, err := p.step(ctx, origin, frame)
+	if err != nil {
+		return err
+	}
+	if len(out.reply) > 0 {
+		w := p.clientOut
+		if origin == "server" {
+			w = p.upstreamOut
+		}
+		if w == nil {
+			return fmt.Errorf("no writer for local reply")
+		}
+		if err := w.Frame(out.reply); err != nil {
+			return err
+		}
+	}
+	if len(out.forward) > 0 {
+		if dest == nil {
+			return fmt.Errorf("no writer for forward")
+		}
+		return dest.Frame(out.forward)
+	}
+	return nil
+}
+
+func (p *Proxy) step(ctx context.Context, origin string, frame []byte) (outcome, error) {
 	msg, err := protocol.Parse(frame)
 	if err != nil {
 		stored := []byte(redact.ReplaceString(string(frame), p.cfg.Policy.Defaults.SecretScan.Classes))
@@ -232,9 +305,9 @@ func (p *Proxy) handle(ctx context.Context, origin string, frame []byte, dest *l
 			DecisionReason: "invalid JSON-RPC",
 		})
 		if p.cfg.Policy.Defaults.OnInvalidMessage == policy.ActionAllow {
-			return dest.Frame(frame)
+			return outcome{forward: frame}, nil
 		}
-		return nil
+		return outcome{}, nil
 	}
 
 	phase := "request"
@@ -295,7 +368,7 @@ func (p *Proxy) handle(ctx context.Context, origin string, frame []byte, dest *l
 
 	bodyAny, err := protocol.Clone(msg.Value)
 	if err != nil {
-		return err
+		return outcome{}, err
 	}
 	body := bodyAny.(map[string]any)
 	var hits []redact.Hit
@@ -305,7 +378,7 @@ func (p *Proxy) handle(ctx context.Context, origin string, frame []byte, dest *l
 	hits = append(hits, redact.Scan(body, decision.SecretClasses)...)
 	raw, err := protocol.Marshal(body)
 	if err != nil {
-		return err
+		return outcome{}, err
 	}
 	fp := ""
 	if msg.Kind() == protocol.KindRequest {
@@ -341,17 +414,20 @@ func (p *Proxy) handle(ctx context.Context, origin string, frame []byte, dest *l
 		Redactions:       redactions,
 	})
 	if err != nil {
-		return err
+		return outcome{}, err
 	}
 
+	done := outcome{parsed: true, kind: msg.Kind(), method: method, idKey: msg.IDKey()}
 	switch decision.Action {
 	case policy.ActionDeny:
-		return p.writeLocalError(origin, exchangeID, method, tool, msg, protocol.CodeDeny, decision)
+		done.reply, err = p.localError(exchangeID, method, tool, msg, protocol.CodeDeny, decision)
+		return done, err
 	case policy.ActionApprove:
 		if msg.Kind() != protocol.KindRequest {
-			return dest.Frame(raw)
+			done.forward = raw
+			return done, nil
 		}
-		return p.approve(ctx, origin, dest, exchangeID, method, tool, uri, progress, msg, decision, raw, approvalSubjectFrom(body, method, tool))
+		return p.approve(ctx, origin, exchangeID, method, tool, uri, progress, msg, decision, raw, approvalSubjectFrom(body, method, tool))
 	default:
 		if msg.Kind() == protocol.KindRequest && msg.HasID {
 			p.addInflight(origin, msg.IDKey(), flight{
@@ -362,23 +438,25 @@ func (p *Proxy) handle(ctx context.Context, origin string, frame []byte, dest *l
 				progress:   progress,
 			})
 		}
-		return dest.Frame(raw)
+		done.forward = raw
+		return done, nil
 	}
 }
 
-func (p *Proxy) approve(ctx context.Context, origin string, dest *lockedWriter, exchangeID, method, tool, uri, progress string, msg protocol.Message, decision policy.Decision, raw []byte, subject string) error {
+func (p *Proxy) approve(ctx context.Context, origin, exchangeID, method, tool, uri, progress string, msg protocol.Message, decision policy.Decision, raw []byte, subject string) (outcome, error) {
+	done := outcome{parsed: true, kind: msg.Kind(), method: method, idKey: msg.IDKey()}
 	spec := decision.Approve
 	if spec == nil {
 		spec = &policy.ApproveSpec{TimeoutMs: 120000, OnTimeout: policy.ActionDeny}
 	}
 	id, err := p.cfg.Store.CreateApproval(p.sessionID, exchangeID, decision.RuleID, decision.Reason, subject)
 	if err != nil {
-		return err
+		return done, err
 	}
 	p.cfg.Log.Printf("approval %s waiting (%s %s): %s", id, method, tool, decision.Reason)
 	resolution, err := p.waitApproval(ctx, id, spec, subject)
 	if err != nil {
-		return err
+		return done, err
 	}
 	allow := resolution == "approved" || (resolution == "timeout" && spec.OnTimeout == policy.ActionAllow)
 	if !allow {
@@ -389,15 +467,16 @@ func (p *Proxy) approve(ctx context.Context, origin string, dest *lockedWriter, 
 			reason = "approval denied"
 		}
 		decision.Reason = reason
-		decision.RuleID = decision.RuleID
-		return p.writeLocalError(origin, exchangeID, method, tool, msg, protocol.CodeApproval, decision)
+		done.reply, err = p.localError(exchangeID, method, tool, msg, protocol.CodeApproval, decision)
+		return done, err
 	}
 	if msg.HasID {
 		p.addInflight(origin, msg.IDKey(), flight{
 			exchangeID: exchangeID, method: method, tool: tool, uri: uri, progress: progress,
 		})
 	}
-	return dest.Frame(raw)
+	done.forward = raw
+	return done, nil
 }
 
 func (p *Proxy) waitApproval(ctx context.Context, id string, spec *policy.ApproveSpec, subject string) (string, error) {
@@ -449,9 +528,9 @@ func (p *Proxy) waitApproval(ctx context.Context, id string, spec *policy.Approv
 	}
 }
 
-func (p *Proxy) writeLocalError(origin, exchangeID, method, tool string, msg protocol.Message, code int, decision policy.Decision) error {
+func (p *Proxy) localError(exchangeID, method, tool string, msg protocol.Message, code int, decision policy.Decision) ([]byte, error) {
 	if !msg.HasID {
-		return nil
+		return nil, nil
 	}
 	target := method
 	if tool != "" {
@@ -460,14 +539,7 @@ func (p *Proxy) writeLocalError(origin, exchangeID, method, tool string, msg pro
 	text := fmt.Sprintf("FlightGate denied %s: %s", target, decision.Reason)
 	frame, err := protocol.ErrorFrame(msg.IDRaw, code, text, string(decision.Action), decision.RuleID, decision.Reason)
 	if err != nil {
-		return err
-	}
-	reply := p.clientOut
-	if origin == "server" {
-		reply = p.upstreamOut
-	}
-	if err := reply.Frame(frame); err != nil {
-		return err
+		return nil, err
 	}
 	c := code
 	_, err = p.cfg.Store.Append(p.sessionID, trace.NewEvent{
@@ -486,7 +558,10 @@ func (p *Proxy) writeLocalError(origin, exchangeID, method, tool string, msg pro
 		DecisionRuleID: decision.RuleID,
 		DecisionReason: decision.Reason,
 	})
-	return err
+	if err != nil {
+		return nil, err
+	}
+	return frame, nil
 }
 
 func (p *Proxy) noteHandshake(origin, phase, method string, msg protocol.Message) {

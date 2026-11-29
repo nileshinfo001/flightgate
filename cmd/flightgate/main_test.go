@@ -19,6 +19,30 @@ func TestPolicyCheck(t *testing.T) {
 	}
 }
 
+func TestHTTPRejectsPublicListen(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run([]string{
+		"proxy", "--transport", "http", "--listen", "0.0.0.0:8080",
+		"--policy", filepath.Join("..", "..", "testdata", "policy.starter.yaml"),
+		"--", "/usr/bin/true",
+	}, &stdout, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "loopback") {
+		t.Fatalf("code %d stderr %s", code, stderr.String())
+	}
+}
+
+func TestRejectsUnknownTransport(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run([]string{
+		"proxy", "--transport", "websocket",
+		"--policy", filepath.Join("..", "..", "testdata", "policy.starter.yaml"),
+		"--", "/usr/bin/true",
+	}, &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("code %d stderr %s", code, stderr.String())
+	}
+}
+
 func TestRejectsUnknownCommand(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if code := run([]string{"nope"}, &stdout, &stderr); code != 2 {
