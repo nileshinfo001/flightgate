@@ -1,0 +1,82 @@
+version: 1
+name: demo-incident
+description: Offline story policy for flightgate replay demo-incident.
+
+defaults:
+  on_invalid_message: deny
+  secret_scan:
+    enabled: true
+    scope: trace_and_wire
+    classes:
+      - openai_api_key
+      - aws_access_key
+      - github_pat
+      - slack_token
+      - private_key
+      - jwt
+      - bearer_token
+
+rules:
+  - id: redact-dotenv-response
+    name: Mask secrets in .env reads
+    reason: .env contents can contain API keys
+    on: response
+    action: redact
+    match:
+      method: tools/call
+      tool: read_file
+      arguments:
+        path:
+          regex: '(^|/)\.env$'
+    redact:
+      - path: $.result.content
+        class: openai_api_key
+        replacement: '***'
+
+  - id: approve-git-push
+    name: Approve git push
+    reason: Pushing to a remote waits for an operator
+    action: approve
+    match:
+      method: tools/call
+      tool: git_push
+    approve:
+      timeout_ms: 120000
+      on_timeout: deny
+
+  - id: redact-email-secret
+    name: Redact email secrets
+    reason: API keys do not belong in email
+    action: redact
+    match:
+      method: tools/call
+      tool: send_email
+    redact:
+      - path: $.arguments.api_key
+        class: openai_api_key
+        replacement: '***'
+
+  - id: deny-prod-delete
+    name: Block production deletes
+    reason: Deleting production data is blocked
+    action: deny
+    match:
+      method: tools/call
+      tool: delete_file
+      arguments:
+        path:
+          regex: '^/prod/'
+
+  - id: velocity-cap
+    name: Read loop cap
+    reason: Runaway read_file loop
+    action: deny
+    match:
+      method: tools/call
+      tool: read_file
+      arguments:
+        path:
+          glob: '/tmp/loop/*'
+    velocity:
+      limit: 14
+      window_seconds: 30

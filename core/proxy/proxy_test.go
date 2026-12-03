@@ -237,6 +237,128 @@ rules:
 	h.stop()
 }
 
+func TestAuditOnlyForwardsDeniedCall(t *testing.T) {
+	pol, err := policy.Load([]byte(`
+version: 1
+defaults:
+  secret_scan:
+    enabled: false
+rules:
+  - id: deny-shell
+    reason: no
+    action: deny
+    match:
+      method: tools/call
+      tool: shell
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := openStore(t)
+	clientR, clientW := io.Pipe()
+	outR, outW := io.Pipe()
+	defer outR.Close()
+	upR, upW := io.Pipe()
+	backR, backW := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{
+			Policy: pol, Store: store, Version: "test", AuditOnly: true,
+			ClientIn: clientR, ClientOut: outW, UpstreamIn: backR, UpstreamOut: upW,
+			Log: log.New(io.Discard, "", 0),
+		})
+	}()
+	defer func() {
+		_ = clientW.Close()
+		_ = backW.Close()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+	}()
+	seen := make(chan []byte, 1)
+	go func() {
+		frame, err := transport.ReadFrame(bufio.NewReader(upR))
+		if err == nil {
+			seen <- frame
+		}
+	}()
+	req := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shell","arguments":{"command":"rm"}}}`)
+	if err := transport.WriteFrame(clientW, req); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case frame := <-seen:
+		if !strings.Contains(string(frame), "shell") {
+			t.Fatalf("forwarded %s", frame)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("audit-only did not forward")
+	}
+	audits, err := store.RecentAudits(5)
+	if err != nil || len(audits) == 0 || !audits[0].AuditOnly || audits[0].Decision != "deny" {
+		t.Fatalf("audits %+v err %v", audits, err)
+	}
+}
+
+func TestResponseRedactsSecret(t *testing.T) {
+	pol, err := policy.Load([]byte(`
+version: 1
+defaults:
+  secret_scan:
+    enabled: true
+    scope: trace_and_wire
+    classes: [openai_api_key]
+rules:
+  - id: hide-env
+    reason: mask env output
+    on: response
+    action: redact
+    match:
+      method: tools/call
+      tool: read_file
+      arguments:
+        path:
+          regex: '(^|/)\.env$'
+    redact:
+      - path: $.result.content
+        class: openai_api_key
+        replacement: '***'
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := openStore(t)
+	h := startProxy(t, pol, store, 0)
+	go func() {
+		frame, err := transport.ReadFrame(h.up)
+		if err != nil {
+			return
+		}
+		msg, _ := protocol.Parse(frame)
+		secret := "sk-" + strings.Repeat("a", 24)
+		b, _ := protocol.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      msg.Value["id"],
+			"result":  map[string]any{"content": "OPENAI_API_KEY=" + secret},
+		})
+		_ = transport.WriteFrame(h.backW, b)
+	}()
+	req := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/home/user/.env"}}}`)
+	if err := transport.WriteFrame(h.clientW, req); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := transport.ReadFrame(h.out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(resp), "sk-") || !strings.Contains(string(resp), "***") {
+		t.Fatalf("response %s", resp)
+	}
+}
+
 func openStore(t *testing.T) *trace.Store {
 	t.Helper()
 	st, err := trace.Open(filepath.Join(t.TempDir(), "flightgate.db"))

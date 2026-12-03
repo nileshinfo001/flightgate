@@ -214,8 +214,12 @@ func (s *Stream) readLoop() {
 			continue
 		}
 		if len(out.reply) > 0 {
-			if err := s.writeUpstream(out.reply); err != nil && s.ctx.Err() == nil {
-				s.cfg.Log.Printf("upstream reply: %v", err)
+			if out.kind == protocol.KindRequest {
+				if err := s.writeUpstream(out.reply); err != nil && s.ctx.Err() == nil {
+					s.cfg.Log.Printf("upstream reply: %v", err)
+				}
+			} else {
+				s.deliver(out.reply)
 			}
 		}
 		if len(out.forward) > 0 {

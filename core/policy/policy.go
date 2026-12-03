@@ -58,6 +58,8 @@ type Defaults struct {
 	OnMatchMiss      map[string]Action
 	OnInvalidMessage Action
 	SecretScan       SecretScan
+	// Mode is "enforce" or "audit". Audit evaluates and records without blocking.
+	Mode string
 }
 
 // SecretScan is the built-in detector pass. Scope trace_and_wire is the only
@@ -68,15 +70,37 @@ type SecretScan struct {
 	Classes []string
 }
 
+// VelocitySpec caps how many matching calls may pass in a window.
+// The caller counts calls. Evaluate only compares the count it is given.
+type VelocitySpec struct {
+	Limit         int
+	WindowSeconds int
+}
+
 // Rule is one user rule. File order is audit order, not precedence.
 type Rule struct {
-	ID      string
-	Reason  string
-	Phase   string
-	Action  Action
-	Match   Match
-	Redact  []RedactSpec
-	Approve *ApproveSpec
+	ID       string
+	Name     string
+	Reason   string
+	Phase    string
+	Action   Action
+	Match    Match
+	Redact   []RedactSpec
+	Approve  *ApproveSpec
+	Velocity *VelocitySpec
+}
+
+// DisplayName is the human label, falling back to the id.
+func (r Rule) DisplayName() string {
+	if strings.TrimSpace(r.Name) != "" {
+		return r.Name
+	}
+	return r.ID
+}
+
+// Audit reports whether the file asks for shadow mode.
+func (p *Policy) Audit() bool {
+	return p != nil && p.Defaults.Mode == "audit"
 }
 
 // RedactSpec replaces one JSON path.
@@ -225,6 +249,7 @@ func defaultDefaults() Defaults {
 			"other":          ActionAllow,
 		},
 		OnInvalidMessage: ActionDeny,
+		Mode:             "enforce",
 		SecretScan: SecretScan{
 			Enabled: true,
 			Scope:   "trace_and_wire",
@@ -238,7 +263,7 @@ func parseDefaults(n *yaml.Node, base Defaults) (Defaults, error) {
 	if err != nil {
 		return Defaults{}, err
 	}
-	if err := allowKeys(m, "on_match_miss", "on_invalid_message", "secret_scan"); err != nil {
+	if err := allowKeys(m, "on_match_miss", "on_invalid_message", "secret_scan", "mode"); err != nil {
 		return Defaults{}, err
 	}
 	if child, ok := m["on_match_miss"]; ok {
@@ -266,6 +291,18 @@ func parseDefaults(n *yaml.Node, base Defaults) (Defaults, error) {
 			return Defaults{}, fmt.Errorf("line %d: on_invalid_message must be allow or deny", child.Line)
 		}
 		base.OnInvalidMessage = a
+	}
+	if child, ok := m["mode"]; ok {
+		s, err := scalar(child)
+		if err != nil {
+			return Defaults{}, err
+		}
+		switch s {
+		case "enforce", "audit":
+			base.Mode = s
+		default:
+			return Defaults{}, fmt.Errorf("line %d: mode must be enforce or audit", child.Line)
+		}
 	}
 	if child, ok := m["secret_scan"]; ok {
 		scan, err := parseScan(child, base.SecretScan)
@@ -334,7 +371,7 @@ func parseRules(n *yaml.Node) ([]Rule, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := allowKeys(m, "id", "reason", "phase", "action", "match", "redact", "approve"); err != nil {
+		if err := allowKeys(m, "id", "name", "reason", "phase", "on", "action", "match", "redact", "approve", "velocity"); err != nil {
 			return nil, fmt.Errorf("line %d: %w", item.Line, err)
 		}
 		r := Rule{Phase: "request"}
@@ -356,17 +393,31 @@ func parseRules(n *yaml.Node) ([]Rule, error) {
 		} else {
 			return nil, fmt.Errorf("line %d: rule %s: reason is required", item.Line, r.ID)
 		}
-		if child, ok := m["phase"]; ok {
+		if child, ok := m["name"]; ok {
 			s, err := scalar(child)
+			if err != nil || strings.TrimSpace(s) == "" {
+				return nil, fmt.Errorf("line %d: rule %s: name must be a non-empty string", item.Line, r.ID)
+			}
+			r.Name = s
+		}
+		phaseSeen := false
+		if child, ok := m["phase"]; ok {
+			s, err := parsePhase(child, r.ID)
 			if err != nil {
 				return nil, err
 			}
-			switch s {
-			case "request", "response", "both":
-				r.Phase = s
-			default:
-				return nil, fmt.Errorf("line %d: rule %s: phase must be request, response, or both", child.Line, r.ID)
+			r.Phase = s
+			phaseSeen = true
+		}
+		if child, ok := m["on"]; ok {
+			s, err := parsePhase(child, r.ID)
+			if err != nil {
+				return nil, err
 			}
+			if phaseSeen && s != r.Phase {
+				return nil, fmt.Errorf("line %d: rule %s: on and phase disagree", child.Line, r.ID)
+			}
+			r.Phase = s
 		}
 		if child, ok := m["action"]; ok {
 			a, err := actionVal(child)
@@ -411,6 +462,16 @@ func parseRules(n *yaml.Node) ([]Rule, error) {
 		}
 		if r.Action == ActionApprove && r.Approve == nil {
 			r.Approve = &ApproveSpec{TimeoutMs: 120000, OnTimeout: ActionDeny}
+		}
+		if child, ok := m["velocity"]; ok {
+			spec, err := parseVelocity(child, r.ID)
+			if err != nil {
+				return nil, err
+			}
+			if r.Action != ActionDeny {
+				return nil, fmt.Errorf("line %d: rule %s: velocity requires action deny", child.Line, r.ID)
+			}
+			r.Velocity = spec
 		}
 		rules = append(rules, r)
 	}
@@ -898,8 +959,50 @@ func actionVal(n *yaml.Node) (Action, error) {
 	case ActionAllow, ActionDeny, ActionRedact, ActionApprove:
 		return Action(s), nil
 	default:
-		return "", fmt.Errorf("line %d: unknown action %q", n.Line, s)
+		return "", fmt.Errorf("line %d: unknown action %q; expected deny | approve | redact | allow", n.Line, s)
 	}
+}
+
+func parsePhase(n *yaml.Node, ruleID string) (string, error) {
+	s, err := scalar(n)
+	if err != nil {
+		return "", err
+	}
+	switch s {
+	case "request", "response", "both":
+		return s, nil
+	default:
+		return "", fmt.Errorf("line %d: rule %s: on/phase must be request, response, or both", n.Line, ruleID)
+	}
+}
+
+func parseVelocity(n *yaml.Node, ruleID string) (*VelocitySpec, error) {
+	m, err := mapping(n)
+	if err != nil {
+		return nil, err
+	}
+	if err := allowKeys(m, "limit", "window_seconds"); err != nil {
+		return nil, fmt.Errorf("rule %s: %w", ruleID, err)
+	}
+	spec := &VelocitySpec{}
+	if child, ok := m["limit"]; ok {
+		v, err := intVal(child)
+		if err != nil {
+			return nil, err
+		}
+		spec.Limit = v
+	}
+	if child, ok := m["window_seconds"]; ok {
+		v, err := intVal(child)
+		if err != nil {
+			return nil, err
+		}
+		spec.WindowSeconds = v
+	}
+	if spec.Limit < 1 || spec.WindowSeconds < 1 {
+		return nil, fmt.Errorf("line %d: rule %s: velocity limit and window_seconds must be >= 1", n.Line, ruleID)
+	}
+	return spec, nil
 }
 
 func stringList(n *yaml.Node) ([]string, error) {

@@ -42,6 +42,8 @@ type Config struct {
 	Extensions   []spi.Extension
 	// Transport is stored on the session row. Empty means stdio.
 	Transport string
+	// AuditOnly evaluates every rule and records the would-be gate, then forwards the original frame.
+	AuditOnly bool
 }
 
 const (
@@ -209,6 +211,7 @@ type Proxy struct {
 	sessionID   string
 	inflight    map[string]flight
 	mu          sync.Mutex
+	velocity    *policy.VelocityTracker
 	clientOut   *lockedWriter
 	upstreamOut *lockedWriter
 }
@@ -219,6 +222,7 @@ type flight struct {
 	tool       string
 	uri        string
 	progress   string
+	args       map[string]any
 }
 
 type lockedWriter struct {
@@ -272,7 +276,9 @@ func (p *Proxy) handle(ctx context.Context, origin string, frame []byte, dest *l
 	}
 	if len(out.reply) > 0 {
 		w := p.clientOut
-		if origin == "server" {
+		// A denied server request is answered to the server. A denied tool
+		// response is answered to the client, which is waiting on that id.
+		if origin == "server" && out.kind == protocol.KindRequest {
 			w = p.upstreamOut
 		}
 		if w == nil {
@@ -330,6 +336,9 @@ func (p *Proxy) step(ctx context.Context, origin string, frame []byte) (outcome,
 			if uri == "" {
 				uri = fl.uri
 			}
+			if len(args) == 0 && len(fl.args) > 0 {
+				args = fl.args
+			}
 		}
 	} else if msg.HasID && msg.Kind() == protocol.KindRequest {
 		exchangeID = trace.NewID()
@@ -357,6 +366,7 @@ func (p *Proxy) step(ctx context.Context, origin string, frame []byte) (outcome,
 		URI:       uri,
 		Arguments: args,
 		Document:  doc,
+		Observed:  p.observe(policy.Input{Phase: phase, Direction: directionOf(origin), Method: method, Tool: tool, URI: uri, Arguments: args, Document: doc}),
 	}
 	started := time.Now()
 	decision := spi.Apply(p.cfg.Extensions, spi.Context{
@@ -366,6 +376,10 @@ func (p *Proxy) step(ctx context.Context, origin string, frame []byte) (outcome,
 
 	p.noteHandshake(origin, phase, method, msg)
 
+	originalRaw, err := protocol.Marshal(msg.Value)
+	if err != nil {
+		return outcome{}, err
+	}
 	bodyAny, err := protocol.Clone(msg.Value)
 	if err != nil {
 		return outcome{}, err
@@ -390,6 +404,34 @@ func (p *Proxy) step(ctx context.Context, origin string, frame []byte) (outcome,
 	if msg.Kind() == protocol.KindRequest {
 		progress = msg.ProgressToken()
 	}
+	auditOnly := p.auditOnly()
+	sent := raw
+	if decision.Action == policy.ActionDeny && !auditOnly {
+		sent = nil
+	}
+	if auditOnly {
+		sent = originalRaw
+	}
+	var audit *trace.AuditRecord
+	if tool != "" || method == "tools/call" || method == "resources/read" || method == "prompts/get" {
+		audit = &trace.AuditRecord{
+			ExchangeID:       exchangeID,
+			ToolName:         tool,
+			RuleEvaluation:   evaluationJSON(decision),
+			PolicyHash:       p.cfg.PolicyHash,
+			PolicyFile:       p.cfg.PolicyPath,
+			Direction:        phase,
+			OriginalPayload:  string(originalRaw),
+			RedactedPayload:  string(raw),
+			SentPayload:      string(sent),
+			AuditOnly:        auditOnly,
+			Decision:         string(decision.Action),
+			RuleID:           decision.RuleID,
+			RuleName:         decision.RuleName,
+			MatchedCondition: decision.MatchedCondition,
+			Reason:           decision.Reason,
+		}
+	}
 	_, err = p.cfg.Store.Append(p.sessionID, trace.NewEvent{
 		Direction:        directionOf(origin),
 		Kind:             string(msg.Kind()),
@@ -412,12 +454,25 @@ func (p *Proxy) step(ctx context.Context, origin string, frame []byte) (outcome,
 		DecisionReason:   decision.Reason,
 		Decisions:        decisions,
 		Redactions:       redactions,
+		Audit:            audit,
 	})
 	if err != nil {
 		return outcome{}, err
 	}
 
 	done := outcome{parsed: true, kind: msg.Kind(), method: method, idKey: msg.IDKey()}
+	if auditOnly {
+		if decision.Action == policy.ActionDeny || decision.Action == policy.ActionApprove || decision.Action == policy.ActionRedact {
+			p.cfg.Log.Printf("audit-only: would %s %s %s (%s)", decision.Action, method, tool, decision.RuleID)
+		}
+		if msg.Kind() == protocol.KindRequest && msg.HasID {
+			p.addInflight(origin, msg.IDKey(), flight{
+				exchangeID: exchangeID, method: method, tool: tool, uri: uri, progress: progress, args: copyArgs(args),
+			})
+		}
+		done.forward = originalRaw
+		return done, nil
+	}
 	switch decision.Action {
 	case policy.ActionDeny:
 		done.reply, err = p.localError(exchangeID, method, tool, msg, protocol.CodeDeny, decision)
@@ -427,7 +482,7 @@ func (p *Proxy) step(ctx context.Context, origin string, frame []byte) (outcome,
 			done.forward = raw
 			return done, nil
 		}
-		return p.approve(ctx, origin, exchangeID, method, tool, uri, progress, msg, decision, raw, approvalSubjectFrom(body, method, tool))
+		return p.approve(ctx, origin, exchangeID, method, tool, uri, progress, msg, decision, raw, args, approvalSubjectFrom(body, method, tool))
 	default:
 		if msg.Kind() == protocol.KindRequest && msg.HasID {
 			p.addInflight(origin, msg.IDKey(), flight{
@@ -436,6 +491,7 @@ func (p *Proxy) step(ctx context.Context, origin string, frame []byte) (outcome,
 				tool:       tool,
 				uri:        uri,
 				progress:   progress,
+				args:       copyArgs(args),
 			})
 		}
 		done.forward = raw
@@ -443,7 +499,7 @@ func (p *Proxy) step(ctx context.Context, origin string, frame []byte) (outcome,
 	}
 }
 
-func (p *Proxy) approve(ctx context.Context, origin, exchangeID, method, tool, uri, progress string, msg protocol.Message, decision policy.Decision, raw []byte, subject string) (outcome, error) {
+func (p *Proxy) approve(ctx context.Context, origin, exchangeID, method, tool, uri, progress string, msg protocol.Message, decision policy.Decision, raw []byte, args map[string]any, subject string) (outcome, error) {
 	done := outcome{parsed: true, kind: msg.Kind(), method: method, idKey: msg.IDKey()}
 	spec := decision.Approve
 	if spec == nil {
@@ -472,7 +528,7 @@ func (p *Proxy) approve(ctx context.Context, origin, exchangeID, method, tool, u
 	}
 	if msg.HasID {
 		p.addInflight(origin, msg.IDKey(), flight{
-			exchangeID: exchangeID, method: method, tool: tool, uri: uri, progress: progress,
+			exchangeID: exchangeID, method: method, tool: tool, uri: uri, progress: progress, args: copyArgs(args),
 		})
 	}
 	done.forward = raw
@@ -657,6 +713,46 @@ func approvalSubjectFrom(body map[string]any, method, tool string) string {
 		return "{}"
 	}
 	return string(encoded)
+}
+
+func (p *Proxy) auditOnly() bool {
+	return p.cfg.AuditOnly || p.cfg.Policy.Audit()
+}
+
+func (p *Proxy) observe(in policy.Input) map[string]int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.velocity == nil {
+		p.velocity = &policy.VelocityTracker{}
+	}
+	return p.velocity.Observe(p.cfg.Policy, in, time.Now())
+}
+
+func copyArgs(args map[string]any) map[string]any {
+	if len(args) == 0 {
+		return nil
+	}
+	cloned, err := protocol.Clone(args)
+	if err != nil {
+		return args
+	}
+	out, _ := cloned.(map[string]any)
+	return out
+}
+
+func evaluationJSON(d policy.Decision) string {
+	snap := map[string]any{"rules": d.Evaluations}
+	if d.Velocity != nil {
+		snap["velocity"] = d.Velocity
+	}
+	if len(d.RedactMatches) > 0 {
+		snap["redactions"] = d.RedactMatches
+	}
+	b, err := json.Marshal(snap)
+	if err != nil {
+		return `{"rules":[]}`
+	}
+	return string(b)
 }
 
 func (p *Proxy) addInflight(origin, idKey string, fl flight) {

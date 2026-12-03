@@ -12,6 +12,7 @@ import (
 // DefaultClasses are the detectors enabled when a policy omits the class list.
 var DefaultClasses = []string{
 	"aws_access_key",
+	"openai_api_key",
 	"github_pat",
 	"slack_token",
 	"private_key",
@@ -46,6 +47,7 @@ var compiled map[string]detector
 func init() {
 	raw := map[string]string{
 		"aws_access_key": `\bAKIA[0-9A-Z]{16}\b`,
+		"openai_api_key": `\bsk-[A-Za-z0-9]{20,}\b`,
 		"github_pat":     `\b(?:github_pat_[A-Za-z0-9_]{20,}|ghp_[A-Za-z0-9]{36})\b`,
 		"slack_token":    `\bxox[baprs]-[A-Za-z0-9-]{10,}\b`,
 		"private_key":    `-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )?PRIVATE KEY-----`,

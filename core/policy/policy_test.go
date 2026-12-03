@@ -3,6 +3,7 @@ package policy
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestStarterSeverityAndExceptions(t *testing.T) {
@@ -108,6 +109,83 @@ rules:
 `))
 	if err == nil || !strings.Contains(err.Error(), "duplicate") {
 		t.Fatalf("dup: %v", err)
+	}
+}
+
+func TestVelocityAndResponsePhase(t *testing.T) {
+	p, err := Load([]byte(`
+version: 1
+rules:
+  - id: velocity-cap
+    name: Read loop cap
+    reason: too many reads
+    on: request
+    action: deny
+    match:
+      method: tools/call
+      tool: read_file
+    velocity:
+      limit: 2
+      window_seconds: 30
+  - id: hide-result
+    name: Hide result
+    reason: mask tool output
+    on: response
+    action: redact
+    match:
+      method: tools/call
+      tool: read_file
+    redact:
+      - path: $.result.content
+        class: openai_api_key
+        replacement: '***'
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tr VelocityTracker
+	var last Decision
+	var actions []Action
+	for i := 1; i <= 3; i++ {
+		in := Input{Phase: "request", Method: "tools/call", Tool: "read_file", Arguments: map[string]any{"path": "/tmp/a"}}
+		in.Observed = tr.Observe(p, in, time.Now())
+		last = p.Evaluate(in)
+		actions = append(actions, last.Action)
+	}
+	if actions[0] != ActionAllow || actions[1] != ActionAllow || actions[2] != ActionDeny || last.RuleID != "velocity-cap" || last.Velocity == nil || last.Velocity.ObservedCount != 3 {
+		t.Fatalf("velocity actions %v %+v", actions, last)
+	}
+	var short bool
+	for _, ev := range last.Evaluations {
+		if ev.RuleID == "hide-result" && ev.ShortCircuited {
+			short = true
+		}
+	}
+	if !short {
+		t.Fatalf("evals %+v", last.Evaluations)
+	}
+	resp := p.Evaluate(Input{
+		Phase: "response", Method: "tools/call", Tool: "read_file",
+		Arguments: map[string]any{"path": "/tmp/a"},
+		Document:  map[string]any{"result": map[string]any{"content": "sk-abcdefghijklmnopqrstuvwxyz"}},
+	})
+	if resp.Action != ActionRedact || resp.RuleID != "hide-result" {
+		t.Fatalf("response %+v", resp)
+	}
+}
+
+func TestBadActionNamesTheRule(t *testing.T) {
+	_, err := Load([]byte(`
+version: 1
+rules:
+  - id: bad-rule
+    reason: no
+    action: drop
+    match:
+      tool: shell
+`))
+	if err == nil || !strings.Contains(err.Error(), "bad-rule") || !strings.Contains(err.Error(), "deny | approve | redact | allow") {
+		t.Fatalf("err %v", err)
 	}
 }
 

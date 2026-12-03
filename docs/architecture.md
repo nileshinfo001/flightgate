@@ -53,7 +53,7 @@ Import direction:
 
 `go test` walks `core/` and `cmd/flightgate` and fails if a source file names the Pro module. Pro's `Extensions()` returns nil until a paid feature is added. An extension may raise severity. `spi.Apply` ignores a result that would lower it, and it keeps core redact operations and secret classes.
 
-Unknown policy keys fail at load. A Pro-only field such as `rate` is rejected by the free parser instead of being ignored.
+Unknown policy keys fail at load. A field such as `rate` is rejected instead of being ignored. Velocity caps are a core rule field named `velocity`.
 
 ## Pipeline
 
@@ -203,7 +203,7 @@ Example launch, also under `wrappers/`:
 
 ## Pro seam
 
-`pro/` is its own Go module, joined by `go.work` while it lives in this repo, with a `replace` back to the root module. It may import `core/spi` only. Future Pro work (offline ed25519 license check, signed audit export, velocity circuit breakers, CI gate) registers through `Tighten` or reads an existing trace. It does not grow a second evaluator.
+`pro/` is its own Go module, joined by `go.work` while it lives in this repo, with a `replace` back to the root module. It may import `core/spi` only. Future Pro work (offline ed25519 license check, signed audit export, CI gate) registers through `Tighten` or reads an existing trace. It does not grow a second evaluator. The free binary already enforces local velocity windows.
 
 ## Trade-offs
 

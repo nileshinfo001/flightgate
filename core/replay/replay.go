@@ -29,6 +29,13 @@ func Load(st *trace.Store, sessionID string) (*Player, error) {
 	return &Player{events: events}, nil
 }
 
+// Playback returns the recorded response. upstream is not called. Replay
+// never dispatches a live tool.
+func (p *Player) Playback(live []byte, upstream func([]byte) ([]byte, error)) ([]byte, error) {
+	_ = upstream
+	return p.ResponseFor(live)
+}
+
 // ResponseFor returns the recorded response for the next client request.
 // The request must match the stored fingerprint. The returned frame uses the
 // id from live.

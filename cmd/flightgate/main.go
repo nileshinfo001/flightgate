@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/nileshmishra/flightgate/core/policy"
@@ -18,7 +19,7 @@ import (
 	"github.com/nileshmishra/flightgate/core/transport"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -40,6 +41,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdProxy(args[1:], stderr)
 	case "policy":
 		return cmdPolicy(args[1:], stdout, stderr)
+	case "explain":
+		return cmdExplain(args[1:], stdout, stderr)
+	case "wrap", "init":
+		return cmdWrap(args[1:], stdout, stderr)
+	case "unwrap":
+		return cmdUnwrap(args[1:], stdout, stderr)
 	case "approve":
 		return cmdApprove(args[1:], false, stderr)
 	case "deny":
@@ -59,13 +66,17 @@ func usage(w io.Writer) {
 	fmt.Fprintf(w, `flightgate %s
 local MCP policy firewall and replay debugger
 
-  flightgate proxy --policy policy.yaml [--db PATH] [--transport stdio|http] [--listen 127.0.0.1:8080] [--path /mcp] [--sse] -- server-command [args...]
+  flightgate proxy --policy policy.yaml [--db PATH] [--transport stdio|http] [--listen 127.0.0.1:8080] [--path /mcp] [--sse] [--audit-only] -- server-command [args...]
   flightgate policy check --policy policy.yaml
+  flightgate policy test [--policy FILE] [--tool NAME --args JSON | --trace FILE | --last N] [--old-policy FILE]
+  flightgate explain (--last | --last-denied | ID) [--json]
   flightgate approve [--db PATH] ID
   flightgate deny [--db PATH] ID
-  flightgate trace list [--db PATH]
-  flightgate trace show [--db PATH] --session ID
-  flightgate replay --session ID [--db PATH]
+  flightgate trace [--session ID] [--tool NAME] [--decision ALLOW|DENY|APPROVE|REDACT]
+  flightgate replay --session ID [--policy FILE] [--db PATH]
+  flightgate replay demo-incident [--speed 1x] [--json] [--no-color]
+  flightgate wrap --policy FILE [--config PATH] [--all]
+  flightgate unwrap [--config PATH]
   flightgate version
 
 Proxy mode writes MCP frames to stdout only. Logs go to stderr.
@@ -86,6 +97,7 @@ func cmdProxy(args []string, stderr io.Writer) int {
 	listen := fs.String("listen", "127.0.0.1:8080", "loopback address for --transport http")
 	mcpPath := fs.String("path", "/mcp", "HTTP path of the MCP endpoint")
 	sse := fs.Bool("sse", true, "enable GET SSE when --transport http")
+	auditOnly := fs.Bool("audit-only", false, "record decisions without blocking or redacting live traffic")
 	if err := fs.Parse(flagArgs); err != nil {
 		return 2
 	}
@@ -127,6 +139,7 @@ func cmdProxy(args []string, stderr io.Writer) int {
 		Version:      version,
 		UpstreamArgs: cmd,
 		Log:          logger,
+		AuditOnly:    *auditOnly,
 	}
 	if *transportName == "http" {
 		err = proxy.ListenAndServe(ctx, proxy.HTTPConfig{
@@ -148,8 +161,15 @@ func cmdProxy(args []string, stderr io.Writer) int {
 }
 
 func cmdPolicy(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 || args[0] != "check" {
-		fmt.Fprintln(stderr, "usage: flightgate policy check --policy policy.yaml")
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "usage: flightgate policy check|test")
+		return 2
+	}
+	if args[0] == "test" {
+		return cmdPolicyTest(args[1:], stdout, stderr)
+	}
+	if args[0] != "check" {
+		fmt.Fprintln(stderr, "usage: flightgate policy check|test")
 		return 2
 	}
 	fs := flag.NewFlagSet("policy check", flag.ContinueOnError)
@@ -201,13 +221,17 @@ func cmdApprove(args []string, deny bool, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "approval was already resolved or does not exist")
 		return 1
 	}
+	if !deny {
+		if rows, err := store.FindAudits(fs.Arg(0), ""); err == nil && len(rows) > 0 && rows[0].OriginalPayload != "" {
+			fmt.Fprintf(os.Stdout, "original %s\n", rows[0].OriginalPayload)
+		}
+	}
 	return 0
 }
 
 func cmdTrace(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: flightgate trace list|show")
-		return 2
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return cmdTraceFilter(args, stdout, stderr)
 	}
 	switch args[0] {
 	case "list":
@@ -252,10 +276,14 @@ func cmdTrace(args []string, stdout, stderr io.Writer) int {
 }
 
 func cmdReplay(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "demo-incident" {
+		return cmdDemo(args[1:], stdout, stderr)
+	}
 	fs := flag.NewFlagSet("replay", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dbPath := fs.String("db", defaultDB(), "sqlite database path")
 	session := fs.String("session", "", "session id")
+	policyPath := fs.String("policy", "", "re-evaluate recorded calls against this policy")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -283,6 +311,12 @@ func cmdReplay(args []string, stdout, stderr io.Writer) int {
 	for _, ev := range events {
 		fmt.Fprintf(stdout, "%d\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			ev.Seq, ev.Direction, ev.Kind, ev.Method, ev.ToolName, ev.Decision, ev.DecisionRuleID)
+	}
+	if *policyPath != "" {
+		if err := printReplayDiff(stdout, events, *policyPath); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
 	}
 	return 0
 }

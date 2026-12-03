@@ -1,7 +1,11 @@
 package policy
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"sync"
+	"time"
 
 	"github.com/nileshmishra/flightgate/core/redact"
 )
@@ -15,6 +19,9 @@ type Input struct {
 	URI       string
 	Arguments map[string]any
 	Document  map[string]any
+	// Observed is the caller's count for each velocity rule, including this call.
+	// Evaluate does not read a clock or a database.
+	Observed map[string]int
 }
 
 // MatchRecord is one rule that matched, or the default when nothing did.
@@ -33,13 +40,83 @@ type MatchRecord struct {
 // Decision is the gate plus the edits to apply when the message is stored
 // or forwarded. Deny stores a secret-scanned copy and does not forward.
 type Decision struct {
-	Action        Action
-	RuleID        string
-	Reason        string
-	Matches       []MatchRecord
-	RedactOps     []redact.Op
-	SecretClasses []string
-	Approve       *ApproveSpec
+	Action           Action
+	RuleID           string
+	Reason           string
+	Matches          []MatchRecord
+	RedactOps        []redact.Op
+	SecretClasses    []string
+	Approve          *ApproveSpec
+	RuleName         string
+	MatchedCondition string
+	Evaluations      []RuleEval
+	Velocity         *VelocityInfo
+	RedactMatches    []RedactMatch
+}
+
+// RuleEval is one row of the decision-time evaluation snapshot.
+type RuleEval struct {
+	RuleID         string        `json:"rule_id"`
+	RuleName       string        `json:"rule_name"`
+	Matched        bool          `json:"matched"`
+	Decision       string        `json:"decision"`
+	Reason         string        `json:"reason"`
+	ShortCircuited bool          `json:"short_circuited"`
+	Velocity       *VelocityInfo `json:"velocity,omitempty"`
+	Redactions     []RedactMatch `json:"redactions,omitempty"`
+}
+
+// VelocityInfo is the cap the caller observed for a rule.
+type VelocityInfo struct {
+	Limit         int    `json:"limit"`
+	WindowSeconds int    `json:"window_seconds"`
+	ObservedCount int    `json:"observed_count"`
+	Tool          string `json:"tool,omitempty"`
+}
+
+// RedactMatch names a path a redact rule edited.
+type RedactMatch struct {
+	PatternName string `json:"pattern_name"`
+	FieldPath   string `json:"field_path"`
+}
+
+// VelocityTracker counts matching calls. It is the only place that remembers
+// time. Evaluate stays a pure function of Input. Observe is safe for
+// concurrent callers; each call receives its own count map.
+type VelocityTracker struct {
+	mu   sync.Mutex
+	hits map[string][]time.Time
+}
+
+// Observe records this call against every velocity rule whose match applies
+// and returns the counts, including this call. A limit of N allows counts
+// 1..N and the next call, count N+1, matches the deny rule.
+func (t *VelocityTracker) Observe(p *Policy, in Input, now time.Time) map[string]int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.hits == nil {
+		t.hits = map[string][]time.Time{}
+	}
+	out := map[string]int{}
+	if p == nil {
+		return out
+	}
+	for _, rule := range p.Rules {
+		if rule.Velocity == nil || !Applies(rule, in) {
+			continue
+		}
+		window := time.Duration(rule.Velocity.WindowSeconds) * time.Second
+		var kept []time.Time
+		for _, ts := range t.hits[rule.ID] {
+			if now.Sub(ts) < window {
+				kept = append(kept, ts)
+			}
+		}
+		kept = append(kept, now)
+		t.hits[rule.ID] = kept
+		out[rule.ID] = len(kept)
+	}
+	return out
 }
 
 // Scrub reports whether secret scan or path replacement should edit the body
@@ -54,17 +131,86 @@ func (d Decision) ForwardNow() bool {
 }
 
 // Evaluate collects every matching rule and keeps the most severe gate.
+// It does not read the network, the database, or stdin.
 func (p *Policy) Evaluate(in Input) Decision {
+	return p.EvaluateContext(context.Background(), in)
+}
+
+// EvaluateContext is Evaluate with a cancellation check. A cancelled context
+// denies the call. The decision is still computed only from in and p.
+func (p *Policy) EvaluateContext(ctx context.Context, in Input) Decision {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return Decision{Action: ActionDeny, Reason: "evaluation cancelled", RuleID: "cancelled", RuleName: "cancelled"}
+	}
+	return p.evaluate(in)
+}
+
+// Applies reports whether a rule's phase and match hit in, ignoring velocity.
+func Applies(rule Rule, in Input) bool {
+	if rule.Phase != "both" && rule.Phase != in.Phase {
+		return false
+	}
+	ok, _ := rule.Match.matches(in)
+	return ok
+}
+
+func (p *Policy) evaluate(in Input) Decision {
 	var matched []ruled
+	var evals []RuleEval
+	short := false
 	for _, rule := range p.Rules {
+		ev := RuleEval{
+			RuleID:   rule.ID,
+			RuleName: rule.DisplayName(),
+			Decision: string(rule.Action),
+			Reason:   rule.Reason,
+		}
+		if rule.Velocity != nil {
+			ev.Velocity = &VelocityInfo{
+				Limit:         rule.Velocity.Limit,
+				WindowSeconds: rule.Velocity.WindowSeconds,
+				ObservedCount: in.Observed[rule.ID],
+				Tool:          in.Tool,
+			}
+		}
+		if short {
+			ev.ShortCircuited = true
+			ev.Matched = false
+			ev.Decision = ""
+			evals = append(evals, ev)
+			continue
+		}
 		if rule.Phase != "both" && rule.Phase != in.Phase {
+			evals = append(evals, ev)
 			continue
 		}
 		ok, where := rule.Match.matches(in)
-		if !ok {
-			continue
+		if ok && rule.Velocity != nil {
+			obs := 0
+			if in.Observed != nil {
+				obs = in.Observed[rule.ID]
+			}
+			ev.Velocity.ObservedCount = obs
+			if obs <= rule.Velocity.Limit {
+				ok = false
+			} else {
+				where = fmt.Sprintf("Limit: %d calls / %ds for tool %s, Got: %d", rule.Velocity.Limit, rule.Velocity.WindowSeconds, in.Tool, obs)
+			}
 		}
-		matched = append(matched, ruled{rule: rule, path: where})
+		ev.Matched = ok
+		if ok {
+			for _, spec := range rule.Redact {
+				ev.Redactions = append(ev.Redactions, RedactMatch{PatternName: spec.Class, FieldPath: spec.Path})
+			}
+			matched = append(matched, ruled{rule: rule, path: where})
+			if rule.Action == ActionDeny {
+				short = true
+			}
+		}
+		evals = append(evals, ev)
 	}
 
 	d := Decision{}
@@ -85,6 +231,9 @@ func (p *Policy) Evaluate(in Input) Decision {
 		}
 		d.RuleID = ""
 		d.Reason = "no rule matched"
+		d.RuleName = "default"
+		d.MatchedCondition = "no rule matched"
+		d.Evaluations = evals
 		return d
 	}
 
@@ -103,6 +252,26 @@ func (p *Policy) Evaluate(in Input) Decision {
 	}
 	d.Action = gate[0].rule.Action
 	d.RuleID = gate[0].rule.ID
+	d.RuleName = gate[0].rule.DisplayName()
+	d.MatchedCondition = gate[0].path
+	d.Evaluations = evals
+	if gate[0].rule.Velocity != nil {
+		obs := 0
+		if in.Observed != nil {
+			obs = in.Observed[gate[0].rule.ID]
+		}
+		d.Velocity = &VelocityInfo{
+			Limit:         gate[0].rule.Velocity.Limit,
+			WindowSeconds: gate[0].rule.Velocity.WindowSeconds,
+			ObservedCount: obs,
+			Tool:          in.Tool,
+		}
+	}
+	for _, mr := range matched {
+		for _, spec := range mr.rule.Redact {
+			d.RedactMatches = append(d.RedactMatches, RedactMatch{PatternName: spec.Class, FieldPath: spec.Path})
+		}
+	}
 	reasons := make([]string, 0, len(gate))
 	for _, mr := range gate {
 		reasons = append(reasons, mr.rule.Reason)

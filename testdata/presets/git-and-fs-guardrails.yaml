@@ -1,0 +1,46 @@
+version: 1
+name: git-and-fs-guardrails
+description: Block shell and .env reads. Approve pushes and deletes.
+
+defaults:
+  on_match_miss:
+    tools_call: allow
+  secret_scan:
+    enabled: true
+    scope: trace_and_wire
+
+rules:
+  - id: deny-shell
+    name: No arbitrary shell
+    reason: Shell execution is blocked. git status is the only command exception.
+    action: deny
+    match:
+      method: tools/call
+      tool:
+        in: [shell, bash, run_terminal_cmd, exec_command]
+      arguments:
+        command:
+          not:
+            regex: '^git status\s*$'
+
+  - id: deny-dotenv
+    name: No raw env files
+    reason: Reading raw .env files is blocked.
+    action: deny
+    match:
+      method: tools/call
+      arguments:
+        path:
+          regex: '(^|/)\.env(\..+)?$'
+
+  - id: approve-publish
+    name: Approve remote writes
+    reason: Deletes and pushes wait for a local operator.
+    action: approve
+    match:
+      method: tools/call
+      tool:
+        in: [delete_file, git_push, gh_pr_merge]
+    approve:
+      timeout_ms: 120000
+      on_timeout: deny

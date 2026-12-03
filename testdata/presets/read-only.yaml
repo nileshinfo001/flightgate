@@ -1,0 +1,29 @@
+version: 1
+name: read-only
+description: Allow reads. Deny writes, deletes, and shell execution.
+
+defaults:
+  on_match_miss:
+    tools_call: allow
+  secret_scan:
+    enabled: true
+    scope: trace_and_wire
+
+rules:
+  - id: deny-shell
+    name: No shell
+    reason: Shell tools can change the machine.
+    action: deny
+    match:
+      method: tools/call
+      tool:
+        in: [shell, bash, run_terminal_cmd, exec_command]
+
+  - id: deny-writes
+    name: No writes
+    reason: This preset is read-only.
+    action: deny
+    match:
+      method: tools/call
+      tool:
+        in: [write_file, delete_file, git_push, gh_pr_merge, send_email]
