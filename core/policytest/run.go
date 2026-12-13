@@ -18,6 +18,7 @@ type Call struct {
 	Args      map[string]any `json:"args"`
 	Direction string         `json:"direction"`
 	Method    string         `json:"method"`
+	Expect    string         `json:"expect,omitempty"`
 }
 
 // Options is one in-memory run. Nothing is executed upstream.
@@ -40,18 +41,32 @@ type Row struct {
 	OldDecision string `json:"old_decision,omitempty"`
 	NewDecision string `json:"new_decision"`
 	Change      string `json:"change"`
+	RuleID      string `json:"rule_id,omitempty"`
+}
+
+// Case is one machine-readable policy test result.
+type Case struct {
+	CaseID   string `json:"case_id"`
+	ToolName string `json:"tool_name"`
+	Expected string `json:"expected"`
+	Actual   string `json:"actual"`
+	Passed   bool   `json:"passed"`
+	RuleID   string `json:"rule_id"`
 }
 
 // Summary is the table plus exit status.
 type Summary struct {
-	Total   int   `json:"total"`
-	Allow   int   `json:"allow"`
-	Deny    int   `json:"deny"`
-	Approve int   `json:"approve"`
-	Redact  int   `json:"redact"`
-	Changed int   `json:"changed"`
-	Rows    []Row `json:"rows"`
-	Exit    int   `json:"-"`
+	Total   int    `json:"total"`
+	Allow   int    `json:"allow"`
+	Deny    int    `json:"deny"`
+	Approve int    `json:"approve"`
+	Redact  int    `json:"redact"`
+	Changed int    `json:"changed"`
+	Passed  int    `json:"passed"`
+	Failed  int    `json:"failed"`
+	Rows    []Row  `json:"rows"`
+	Cases   []Case `json:"cases"`
+	Exit    int    `json:"-"`
 }
 
 // Run evaluates calls. Exit is 0 or 1. Invalid policy is the caller's exit 2.
@@ -82,6 +97,7 @@ func Run(opt Options) (Summary, error) {
 			Args:        brief(call.Args),
 			NewDecision: strings.ToUpper(string(next.Action)),
 			Change:      "same",
+			RuleID:      next.RuleID,
 		}
 		if opt.Old != nil {
 			prev := decide(opt.Old, &oldTrack, call)
@@ -91,6 +107,32 @@ func Run(opt Options) (Summary, error) {
 				sum.Changed++
 			}
 		}
+		expected := row.NewDecision
+		if call.Expect != "" {
+			expected = strings.ToUpper(call.Expect)
+		} else if row.OldDecision != "" {
+			expected = row.OldDecision
+		}
+		passed := expected == row.NewDecision
+		if opt.FailOnDeny && row.NewDecision == "DENY" {
+			passed = false
+		}
+		if opt.FailOnApprove && row.NewDecision == "APPROVE" {
+			passed = false
+		}
+		if passed {
+			sum.Passed++
+		} else {
+			sum.Failed++
+		}
+		sum.Cases = append(sum.Cases, Case{
+			CaseID:   call.ID,
+			ToolName: call.Tool,
+			Expected: expected,
+			Actual:   row.NewDecision,
+			Passed:   passed,
+			RuleID:   next.RuleID,
+		})
 		switch strings.ToLower(row.NewDecision) {
 		case "allow":
 			sum.Allow++

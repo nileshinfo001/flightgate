@@ -48,6 +48,13 @@ func Run(opt Options) (Result, error) {
 		for _, r := range rows {
 			fmt.Fprintf(&b, "%s\t%s\t%s\t%s\n", r.ID, r.ToolName, strings.ToUpper(r.Decision), relTime(r.Timestamp))
 		}
+		if opt.JSON {
+			text, err := jsonError("ambiguous", opt.ID, b.String())
+			if err != nil {
+				return Result{}, err
+			}
+			return Result{Text: text, Warning: b.String(), Code: 2}, nil
+		}
 		return Result{Text: b.String(), Code: 2}, nil
 	}
 	if row == nil {
@@ -62,6 +69,13 @@ func Run(opt Options) (Result, error) {
 		if len(hint) == 1 {
 			h := hint[0]
 			msg += fmt.Sprintf("\nDid you mean %s (%s, %s)?", h.ID, h.ToolName, relTime(h.Timestamp))
+		}
+		if opt.JSON {
+			text, err := jsonError("not_found", opt.ID, msg)
+			if err != nil {
+				return Result{}, err
+			}
+			return Result{Text: text, Warning: msg, Code: 1}, nil
 		}
 		return Result{Text: msg + "\n", Code: 1}, nil
 	}
@@ -209,6 +223,19 @@ func renderJSON(row trace.AuditRecord, st *trace.Store) (string, error) {
 			rules = json.RawMessage(row.RuleEvaluation)
 		}
 	}
+	server := ""
+	if st != nil && row.SessionID != "" {
+		name, err := st.ServerName(row.SessionID)
+		if err != nil {
+			return "", err
+		}
+		server = name
+	}
+	fixes := suggestions(row, st)
+	fix := ""
+	if len(fixes) > 0 {
+		fix = fixes[0]
+	}
 	rep := map[string]any{
 		"id":                row.ID,
 		"session_id":        row.SessionID,
@@ -220,12 +247,17 @@ func renderJSON(row trace.AuditRecord, st *trace.Store) (string, error) {
 		"decision":          strings.ToUpper(row.Decision),
 		"rule_id":           row.RuleID,
 		"rule_name":         row.RuleName,
+		"tool_name":         row.ToolName,
+		"server_name":       server,
+		"reason":            whyText(row),
 		"matched_condition": row.MatchedCondition,
 		"original_args":     rawOrNil(argsJSON(row.OriginalPayload)),
 		"redacted_args":     rawOrNil(redactedJSON(row)),
 		"sent_args":         rawOrNil(sentJSON(row)),
+		"blast_radius":      blastJSON(row.BlastRadiusJSON),
 		"why":               whyText(row),
-		"fix_suggestions":   suggestions(row, st),
+		"suggested_fix":     fix,
+		"fix_suggestions":   fixes,
 		"rule_evaluation":   rules,
 	}
 	b, err := json.MarshalIndent(rep, "", "  ")
@@ -233,6 +265,35 @@ func renderJSON(row trace.AuditRecord, st *trace.Store) (string, error) {
 		return "", err
 	}
 	return string(b) + "\n", nil
+}
+
+func jsonError(kind, id, reason string) (string, error) {
+	rep := map[string]any{
+		"error":         kind,
+		"id":            id,
+		"decision":      "",
+		"rule_id":       "",
+		"tool_name":     "",
+		"server_name":   "",
+		"reason":        reason,
+		"redacted_args": nil,
+		"blast_radius":  nil,
+		"suggested_fix": "",
+		"timestamp":     "",
+	}
+	b, err := json.MarshalIndent(rep, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return string(b) + "\n", nil
+}
+
+func blastJSON(raw string) any {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || !json.Valid([]byte(raw)) {
+		return nil
+	}
+	return json.RawMessage(raw)
 }
 
 func callLabel(row trace.AuditRecord) string {

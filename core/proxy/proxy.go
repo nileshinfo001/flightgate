@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -22,6 +23,8 @@ import (
 	"github.com/nileshmishra/flightgate/core/spi"
 	"github.com/nileshmishra/flightgate/core/trace"
 	"github.com/nileshmishra/flightgate/core/transport"
+	"github.com/nileshmishra/flightgate/internal/blastradius"
+	"github.com/nileshmishra/flightgate/internal/credentials"
 )
 
 // Config wires one proxy run. Set UpstreamArgs to spawn a child server, or
@@ -44,6 +47,12 @@ type Config struct {
 	Transport string
 	// AuditOnly evaluates every rule and records the would-be gate, then forwards the original frame.
 	AuditOnly bool
+	// Vault swaps credential placeholders after an allow or approve. Nil disables swapping.
+	Vault *credentials.Vault
+	// Workspace is the blast-radius filesystem root. Empty becomes "." when a blast preview runs.
+	Workspace string
+	// SQLDSN is an optional read-only database for SQL blast-radius counts.
+	SQLDSN string
 }
 
 const (
@@ -67,6 +76,9 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.Version == "" {
 		cfg.Version = "0.1.0"
 	}
+	if err := prepare(&cfg); err != nil {
+		return err
+	}
 	if len(cfg.UpstreamArgs) > 0 {
 		return runCommand(ctx, cfg)
 	}
@@ -78,11 +90,14 @@ func Run(ctx context.Context, cfg Config) error {
 
 func runCommand(ctx context.Context, cfg Config) error {
 	cmd := exec.CommandContext(ctx, cfg.UpstreamArgs[0], cfg.UpstreamArgs[1:]...)
+	if cfg.Vault != nil {
+		cmd.Env = cfg.Vault.ChildEnv(os.Environ())
+	}
 	stderr := cfg.Log.Writer()
 	if stderr == nil {
 		stderr = io.Discard
 	}
-	cmd.Stderr = scrubWriter{w: stderr, classes: cfg.Policy.Defaults.SecretScan.Classes}
+	cmd.Stderr = scrubWriter{w: stderr, classes: cfg.Policy.Defaults.SecretScan.Classes, vault: cfg.Vault}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -267,6 +282,8 @@ type outcome struct {
 	kind    protocol.Kind
 	method  string
 	idKey   string
+	// swap is set only after an allow or an approved call. Audit-only forwards stay false.
+	swap bool
 }
 
 func (p *Proxy) handle(ctx context.Context, origin string, frame []byte, dest *lockedWriter) error {
@@ -380,6 +397,9 @@ func (p *Proxy) step(ctx context.Context, origin string, frame []byte) (outcome,
 	if err != nil {
 		return outcome{}, err
 	}
+	if p.cfg.Vault != nil {
+		originalRaw = p.cfg.Vault.Scrub(originalRaw)
+	}
 	bodyAny, err := protocol.Clone(msg.Value)
 	if err != nil {
 		return outcome{}, err
@@ -393,6 +413,9 @@ func (p *Proxy) step(ctx context.Context, origin string, frame []byte) (outcome,
 	raw, err := protocol.Marshal(body)
 	if err != nil {
 		return outcome{}, err
+	}
+	if p.cfg.Vault != nil {
+		raw = p.cfg.Vault.Scrub(raw)
 	}
 	fp := ""
 	if msg.Kind() == protocol.KindRequest {
@@ -412,6 +435,16 @@ func (p *Proxy) step(ctx context.Context, origin string, frame []byte) (outcome,
 	if auditOnly {
 		sent = originalRaw
 	}
+	blastText := ""
+	blastSummary := ""
+	if blastradius.Needed(string(decision.Action), tool) {
+		rep := blastradius.Analyze(ctx, blastradius.Input{
+			Action: string(decision.Action), Tool: tool, Args: args,
+			Root: p.cfg.Workspace, SQLDSN: p.cfg.SQLDSN,
+		})
+		blastText = rep.JSON()
+		blastSummary = rep.Summary
+	}
 	var audit *trace.AuditRecord
 	if tool != "" || method == "tools/call" || method == "resources/read" || method == "prompts/get" {
 		audit = &trace.AuditRecord{
@@ -430,6 +463,7 @@ func (p *Proxy) step(ctx context.Context, origin string, frame []byte) (outcome,
 			RuleName:         decision.RuleName,
 			MatchedCondition: decision.MatchedCondition,
 			Reason:           decision.Reason,
+			BlastRadiusJSON:  blastText,
 		}
 	}
 	_, err = p.cfg.Store.Append(p.sessionID, trace.NewEvent{
@@ -482,7 +516,11 @@ func (p *Proxy) step(ctx context.Context, origin string, frame []byte) (outcome,
 			done.forward = raw
 			return done, nil
 		}
-		return p.approve(ctx, origin, exchangeID, method, tool, uri, progress, msg, decision, raw, args, approvalSubjectFrom(body, method, tool))
+		subject := approvalSubjectFrom(body, method, tool)
+		if p.cfg.Vault != nil {
+			subject = string(p.cfg.Vault.Scrub([]byte(subject)))
+		}
+		return p.approve(ctx, origin, exchangeID, method, tool, uri, progress, msg, decision, raw, args, subject, blastSummary)
 	default:
 		if msg.Kind() == protocol.KindRequest && msg.HasID {
 			p.addInflight(origin, msg.IDKey(), flight{
@@ -495,11 +533,22 @@ func (p *Proxy) step(ctx context.Context, origin string, frame []byte) (outcome,
 			})
 		}
 		done.forward = raw
+		if origin == "client" {
+			done.forward = forwardBytes(p, decision, tool, raw)
+			done.swap = decision.Action == policy.ActionAllow
+		}
 		return done, nil
 	}
 }
 
-func (p *Proxy) approve(ctx context.Context, origin, exchangeID, method, tool, uri, progress string, msg protocol.Message, decision policy.Decision, raw []byte, args map[string]any, subject string) (outcome, error) {
+func forwardBytes(p *Proxy, decision policy.Decision, tool string, raw []byte) []byte {
+	if decision.Action == policy.ActionAllow && p.cfg.Vault != nil {
+		return p.cfg.Vault.Inject(raw, tool)
+	}
+	return raw
+}
+
+func (p *Proxy) approve(ctx context.Context, origin, exchangeID, method, tool, uri, progress string, msg protocol.Message, decision policy.Decision, raw []byte, args map[string]any, subject, blast string) (outcome, error) {
 	done := outcome{parsed: true, kind: msg.Kind(), method: method, idKey: msg.IDKey()}
 	spec := decision.Approve
 	if spec == nil {
@@ -509,7 +558,11 @@ func (p *Proxy) approve(ctx context.Context, origin, exchangeID, method, tool, u
 	if err != nil {
 		return done, err
 	}
-	p.cfg.Log.Printf("approval %s waiting (%s %s): %s", id, method, tool, decision.Reason)
+	if blast != "" {
+		p.cfg.Log.Printf("approval %s waiting (%s %s): %s impact: %s", id, method, tool, decision.Reason, blast)
+	} else {
+		p.cfg.Log.Printf("approval %s waiting (%s %s): %s", id, method, tool, decision.Reason)
+	}
 	resolution, err := p.waitApproval(ctx, id, spec, subject)
 	if err != nil {
 		return done, err
@@ -532,6 +585,12 @@ func (p *Proxy) approve(ctx context.Context, origin, exchangeID, method, tool, u
 		})
 	}
 	done.forward = raw
+	if origin == "client" {
+		done.swap = true
+		if p.cfg.Vault != nil {
+			done.forward = p.cfg.Vault.Inject(raw, tool)
+		}
+	}
 	return done, nil
 }
 
@@ -824,9 +883,36 @@ func redactArgList(args []string, classes []string) string {
 	return string(b)
 }
 
+func prepare(cfg *Config) error {
+	if cfg.Policy == nil {
+		return nil
+	}
+	if cfg.Vault == nil && len(cfg.Policy.Credentials) > 0 {
+		v, err := credentials.Load(cfg.Policy.Credentials, os.Environ())
+		if err != nil {
+			return err
+		}
+		cfg.Vault = v
+	}
+	if cfg.Workspace == "" {
+		cfg.Workspace = cfg.Policy.Blast.Workspace
+	}
+	if cfg.Workspace == "" {
+		cfg.Workspace = "."
+	}
+	if cfg.SQLDSN == "" {
+		cfg.SQLDSN = cfg.Policy.Blast.SQLDSN
+	}
+	if cfg.SQLDSN == "" {
+		cfg.SQLDSN = os.Getenv("FLIGHTGATE_SQL_DSN")
+	}
+	return nil
+}
+
 type scrubWriter struct {
 	w       io.Writer
 	classes []string
+	vault   *credentials.Vault
 }
 
 func (s scrubWriter) Write(p []byte) (int, error) {
@@ -834,6 +920,9 @@ func (s scrubWriter) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	cleaned := redact.ReplaceString(string(p), s.classes)
+	if s.vault != nil {
+		cleaned = string(s.vault.Scrub([]byte(cleaned)))
+	}
 	if _, err := io.WriteString(s.w, cleaned); err != nil {
 		return 0, err
 	}

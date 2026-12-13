@@ -69,6 +69,52 @@ func Wrap(path, policyPath string, all bool, names []string) error {
 	return os.WriteFile(path, out, 0o600)
 }
 
+// Server is one MCP command that wrap would rewrite.
+type Server struct {
+	Name    string
+	Command string
+	Args    []string
+}
+
+// Selected lists servers that Wrap would rewrite.
+func Selected(path string, all bool, names []string) ([]Server, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	_, servers, err := serverMap(doc)
+	if err != nil {
+		return nil, err
+	}
+	want := map[string]bool{}
+	for _, n := range names {
+		want[n] = true
+	}
+	if !all && len(want) == 0 {
+		all = true
+	}
+	var out []Server
+	for name, raw := range servers {
+		if !all && !want[name] {
+			continue
+		}
+		box, ok := raw.(map[string]any)
+		if !ok || wrapped(box) {
+			continue
+		}
+		cmd, _ := box["command"].(string)
+		if cmd == "" {
+			continue
+		}
+		out = append(out, Server{Name: name, Command: cmd, Args: stringArgs(box["args"])})
+	}
+	return out, nil
+}
+
 // Unwrap restores the original file from the sidecar written by Wrap.
 func Unwrap(path string) error {
 	side := path + ".flightgate-orig"

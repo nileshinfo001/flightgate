@@ -13,7 +13,7 @@ Use `flightgate` as an inline policy firewall and trace debugger when running or
 2. **Precedence order**: Policy evaluation follows `deny > approve > redact > allow`. An allow rule cannot override a deny.
 3. **Never retry a `deny` automatically**: If `flightgate` returns a JSON-RPC error with `action: "deny"` (or an approval timeout / explicit `deny`), stop and surface the reason to the user instead of re-sending the blocked call.
 4. **Handle `approve` gates cleanly**: When a call pauses for local operator approval, share the approval id and wait for `flightgate approve <ID>` or `flightgate deny <ID>`. The default gate expires after 120s and then denies.
-5. **Inspect before changing policy**: Use `flightgate explain` on the stored call. Do not guess a new rule from memory when the trace has `rule_evaluation`.
+5. **Inspect before changing policy**: Use `flightgate explain --last-denied --json` on a denied call, or `flightgate explain --json <ID>` for a specific call. Parse stdout only. Diagnostics are on stderr. Do not guess a new rule from memory when the trace has `rule_evaluation`. Use `suggested_fix` and `blast_radius` from that JSON before editing the policy.
 
 ## Common Commands
 
@@ -29,18 +29,17 @@ Use `flightgate` as an inline policy firewall and trace debugger when running or
   ```bash
   flightgate proxy --audit-only --policy testdata/policy.starter.yaml -- npx -y some-mcp-server
   ```
-- **Explain the last deny**:
+- **Explain the last deny** (`--json` is the form to parse; stdout is indented JSON and diagnostics stay on stderr):
   ```bash
-  flightgate explain --last-denied
-  flightgate explain --last --json
+  flightgate explain --last-denied --json
   ```
 - **Offline demo**:
   ```bash
   flightgate replay demo-incident --speed 0 --no-color
-  flightgate explain --last-denied
+  flightgate explain --last-denied --json
   flightgate trace --session demo-incident
 ```
-  `explain --last-denied` after the demo is the `delete_file /prod/users.db` denial. The velocity cap is the step before it.
+  `explain --last-denied --json` after the demo is the `delete_file /prod/users.db` denial (`rule_id` `deny-prod-delete`). The velocity cap is the step before it.
 - **Dry-run a policy**:
   ```bash
   flightgate policy test --policy testdata/policy.starter.yaml --tool shell --args '{"command":"rm -rf /"}'
@@ -79,4 +78,10 @@ Presets live in `testdata/presets/`: `read-only.yaml`, `git-and-fs-guardrails.ya
 
 ## Approval and explain
 
-When a call is waiting, `flightgate explain <ID>` prints the full arguments and the command to approve or deny it. The approval id in that output is the one `flightgate approve` accepts. Do not invent a second evaluator. Replay and `policy test` only read or re-evaluate; they do not call the tool again.
+When a call is waiting, `flightgate explain --json <ID>` includes the arguments and `suggested_fix`. The approval id in the text form is the one `flightgate approve` accepts. Do not invent a second evaluator. Replay and `policy test` only read or re-evaluate; they do not call the tool again.
+
+## Wrap, credentials, and blast radius
+
+- Before `flightgate wrap` rewrites a client config it reads local `package.json`, `setup.py`, `pyproject.toml`, shell scripts, `SKILL.md`, and `README.md`. It does not execute them. High-severity findings stop the wrap unless the operator passes `--force` or types `yes`. Use `--skip-check` only when that read is intentionally bypassed. `--scanner <cmd>` runs an external scanner on local server paths and fails closed on a non-zero exit.
+- Credential values stay in FlightGate's environment. Wrapped servers see `fg_tok_<id>`. The real value is swapped only after `allow` or `approve`, and only for tools or headers listed on that credential. Do not expect a raw secret in SQLite, `explain`, or stderr. There is no TLS MITM. `flightgate proxy --upstream-url` is the HTTP form of that swap; it is not a `wrap` flag.
+- `blast_radius` is present on approve and deny explanations. Allow and redact calls skip that preview. A `timeout` status means the two-second cap was hit. Treat `production: true` as a reason to stop and ask the user.

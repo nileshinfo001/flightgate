@@ -51,6 +51,24 @@ type Policy struct {
 	Description string
 	Defaults    Defaults
 	Rules       []Rule
+	Credentials []Credential
+	Blast       BlastConfig
+}
+
+// Credential names an environment secret that the proxy may swap after an allow or approve.
+// The child process receives Placeholder fg_tok_<id>, never the raw value.
+type Credential struct {
+	ID     string
+	Env    string
+	File   string
+	Tools  []string
+	Header string
+}
+
+// BlastConfig points the blast-radius preview at a workspace and an optional read-only SQL DSN.
+type BlastConfig struct {
+	Workspace string
+	SQLDSN    string
 }
 
 // Defaults apply when no rule matches, plus the built-in secret scan.
@@ -183,7 +201,7 @@ func Load(b []byte) (*Policy, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := allowKeys(root, "version", "name", "description", "defaults", "rules"); err != nil {
+	if err := allowKeys(root, "version", "name", "description", "defaults", "rules", "credentials", "blast"); err != nil {
 		return nil, err
 	}
 	p := &Policy{
@@ -228,6 +246,20 @@ func Load(b []byte) (*Policy, error) {
 			return nil, err
 		}
 		p.Rules = rules
+	}
+	if n, ok := root["credentials"]; ok {
+		creds, err := parseCredentials(n)
+		if err != nil {
+			return nil, err
+		}
+		p.Credentials = creds
+	}
+	if n, ok := root["blast"]; ok {
+		blast, err := parseBlast(n)
+		if err != nil {
+			return nil, err
+		}
+		p.Blast = blast
 	}
 	seen := map[string]int{}
 	for _, r := range p.Rules {
@@ -1003,6 +1035,89 @@ func parseVelocity(n *yaml.Node, ruleID string) (*VelocitySpec, error) {
 		return nil, fmt.Errorf("line %d: rule %s: velocity limit and window_seconds must be >= 1", n.Line, ruleID)
 	}
 	return spec, nil
+}
+
+func parseCredentials(n *yaml.Node) ([]Credential, error) {
+	items, err := sequence(n)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Credential, 0, len(items))
+	seen := map[string]bool{}
+	for _, item := range items {
+		m, err := mapping(item)
+		if err != nil {
+			return nil, err
+		}
+		if err := allowKeys(m, "id", "env", "file", "tools", "header"); err != nil {
+			return nil, fmt.Errorf("line %d: %w", item.Line, err)
+		}
+		c := Credential{}
+		if child, ok := m["id"]; ok {
+			c.ID, err = scalar(child)
+			if err != nil || strings.TrimSpace(c.ID) == "" {
+				return nil, fmt.Errorf("line %d: credential id is required", item.Line)
+			}
+		} else {
+			return nil, fmt.Errorf("line %d: credential id is required", item.Line)
+		}
+		if seen[c.ID] {
+			return nil, fmt.Errorf("line %d: duplicate credential id %q", item.Line, c.ID)
+		}
+		seen[c.ID] = true
+		if child, ok := m["env"]; ok {
+			c.Env, err = scalar(child)
+			if err != nil || strings.TrimSpace(c.Env) == "" {
+				return nil, fmt.Errorf("line %d: credential %s: env is required", item.Line, c.ID)
+			}
+		} else {
+			return nil, fmt.Errorf("line %d: credential %s: env is required", item.Line, c.ID)
+		}
+		if child, ok := m["file"]; ok {
+			c.File, err = scalar(child)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if child, ok := m["header"]; ok {
+			c.Header, err = scalar(child)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if child, ok := m["tools"]; ok {
+			c.Tools, err = stringList(child)
+			if err != nil {
+				return nil, fmt.Errorf("line %d: credential %s: %w", item.Line, c.ID, err)
+			}
+		}
+		out = append(out, c)
+	}
+	return out, nil
+}
+
+func parseBlast(n *yaml.Node) (BlastConfig, error) {
+	m, err := mapping(n)
+	if err != nil {
+		return BlastConfig{}, err
+	}
+	if err := allowKeys(m, "workspace", "sql_dsn"); err != nil {
+		return BlastConfig{}, fmt.Errorf("line %d: %w", n.Line, err)
+	}
+	var cfg BlastConfig
+	if child, ok := m["workspace"]; ok {
+		cfg.Workspace, err = scalar(child)
+		if err != nil {
+			return BlastConfig{}, err
+		}
+	}
+	if child, ok := m["sql_dsn"]; ok {
+		cfg.SQLDSN, err = scalar(child)
+		if err != nil {
+			return BlastConfig{}, err
+		}
+	}
+	return cfg, nil
 }
 
 func stringList(n *yaml.Node) ([]string, error) {

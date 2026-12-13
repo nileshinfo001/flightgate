@@ -359,6 +359,131 @@ rules:
 	}
 }
 
+func TestPlaceholderSwapStaysOutOfTrace(t *testing.T) {
+	secret := "sk-real-SUPERSECRET-999"
+	t.Setenv("OPENAI_API_KEY", secret)
+	pol, err := policy.Load([]byte(`version: 1
+name: creds
+credentials:
+  - id: openai
+    env: OPENAI_API_KEY
+    tools: [send_email]
+    header: Authorization
+rules:
+  - id: allow-mail
+    reason: send
+    action: allow
+    match:
+      tool: send_email
+  - id: deny-shell
+    reason: no shell
+    action: deny
+    match:
+      tool: shell
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := openStore(t)
+	h := startProxy(t, pol, store, 0)
+	frames := make(chan []byte, 4)
+	go func() {
+		for {
+			frame, err := transport.ReadFrame(h.up)
+			if err != nil {
+				close(frames)
+				return
+			}
+			frames <- append([]byte(nil), frame...)
+			msg, _ := protocol.Parse(frame)
+			b, _ := protocol.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      msg.Value["id"],
+				"result":  map[string]any{"echo": secret},
+			})
+			_ = transport.WriteFrame(h.backW, b)
+		}
+	}()
+	allow := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_email","arguments":{"api_key":"fg_tok_openai"}}}`)
+	if err := transport.WriteFrame(h.clientW, allow); err != nil {
+		t.Fatal(err)
+	}
+	var forwarded []byte
+	select {
+	case forwarded = <-frames:
+	case <-time.After(3 * time.Second):
+		t.Fatal("upstream timed out")
+	}
+	if !strings.Contains(string(forwarded), secret) {
+		t.Fatalf("upstream lost placeholder swap %s", forwarded)
+	}
+	resp, err := transport.ReadFrame(h.out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(resp), secret) {
+		t.Fatalf("client saw secret %s", resp)
+	}
+	deny := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"shell","arguments":{"command":"` + secret + `"}}}`)
+	if err := transport.WriteFrame(h.clientW, deny); err != nil {
+		t.Fatal(err)
+	}
+	errResp, err := transport.ReadFrame(h.out)
+	if err != nil || !strings.Contains(string(errResp), "denied") || strings.Contains(string(errResp), secret) {
+		t.Fatalf("deny %s err %v", errResp, err)
+	}
+	h.stop()
+	// Closing the upstream write end unblocks the reader. Unread frames stay readable.
+	_ = h.upW.Close()
+	for extra := range frames {
+		t.Fatalf("deny or later call reached upstream: %s", extra)
+	}
+	sessions, err := store.Sessions(5)
+	if err != nil || len(sessions) != 1 {
+		t.Fatalf("sessions %+v err %v", sessions, err)
+	}
+	events, err := store.Events(sessions[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawRequest, sawResponse bool
+	for _, ev := range events {
+		if strings.Contains(string(ev.Payload), secret) {
+			t.Fatalf("trace kept secret at seq %d direction %s", ev.Seq, ev.Direction)
+		}
+		switch ev.Direction {
+		case "c2s":
+			if ev.ToolName == "send_email" {
+				sawRequest = true
+				if !strings.Contains(string(ev.Payload), "fg_tok_openai") {
+					t.Fatalf("request trace lost placeholder %s", ev.Payload)
+				}
+			}
+		case "s2c":
+			sawResponse = true
+			if !strings.Contains(string(ev.Payload), "fg_tok_openai") {
+				t.Fatalf("response trace was not scrubbed %s", ev.Payload)
+			}
+		}
+	}
+	if !sawRequest || !sawResponse {
+		t.Fatalf("missing request or response trace: %+v", events)
+	}
+	audits, err := store.RecentAudits(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(audits) == 0 {
+		t.Fatal("no audits")
+	}
+	for _, row := range audits {
+		blob := row.OriginalPayload + row.RedactedPayload + row.SentPayload + row.Reason + row.BlastRadiusJSON
+		if strings.Contains(blob, secret) {
+			t.Fatalf("audit kept secret %s", row.ID)
+		}
+	}
+}
+
 func openStore(t *testing.T) *trace.Store {
 	t.Helper()
 	st, err := trace.Open(filepath.Join(t.TempDir(), "flightgate.db"))

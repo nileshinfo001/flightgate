@@ -56,7 +56,7 @@ func TestLegacyV1DatabaseGainsAuditColumns(t *testing.T) {
 	if err := st.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 2 {
+	if version != 3 {
 		t.Fatalf("user_version %d", version)
 	}
 	events, err := st.Events("legacy-session")
@@ -82,6 +82,7 @@ func TestLegacyV1DatabaseGainsAuditColumns(t *testing.T) {
 	for _, name := range []string{
 		"rule_evaluation", "policy_hash", "policy_file", "direction",
 		"original_payload", "redacted_payload", "sent_payload", "audit_only", "is_replay",
+		"blast_radius_json",
 	} {
 		if !cols[name] {
 			t.Fatalf("missing column %s in %v", name, cols)

@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/nileshmishra/flightgate/core/protocol"
 	"github.com/nileshmishra/flightgate/core/transport"
+	"github.com/nileshmishra/flightgate/internal/credentials"
 )
 
 // HTTPConfig is one Streamable HTTP listener in front of a stdio upstream.
@@ -29,6 +31,10 @@ type HTTPConfig struct {
 	Path string
 	// SSE enables GET on Path. When false, GET returns 405.
 	SSE bool
+	// UpstreamURL is an optional remote MCP endpoint. When set, an allowed
+	// request is posted there with credential placeholders swapped. TLS uses
+	// the process default trust store. FlightGate does not install a CA.
+	UpstreamURL string
 }
 
 // Stream is a Streamable HTTP session owner. One listener keeps one MCP
@@ -72,6 +78,10 @@ func NewStream(ctx context.Context, cfg HTTPConfig) (*Stream, error) {
 		ctx:     ctx,
 		cancel:  cancel,
 		waiters: map[string]chan []byte{},
+	}
+	if err := prepare(&s.cfg.Config); err != nil {
+		cancel()
+		return nil, err
 	}
 	if err := s.startUpstream(); err != nil {
 		cancel()
@@ -153,11 +163,14 @@ func (s *Stream) Wait() {
 func (s *Stream) startUpstream() error {
 	if len(s.cfg.UpstreamArgs) > 0 {
 		cmd := exec.CommandContext(s.ctx, s.cfg.UpstreamArgs[0], s.cfg.UpstreamArgs[1:]...)
+		if s.cfg.Vault != nil {
+			cmd.Env = s.cfg.Vault.ChildEnv(os.Environ())
+		}
 		stderr := s.cfg.Log.Writer()
 		if stderr == nil {
 			stderr = io.Discard
 		}
-		cmd.Stderr = scrubWriter{w: stderr, classes: s.cfg.Policy.Defaults.SecretScan.Classes}
+		cmd.Stderr = scrubWriter{w: stderr, classes: s.cfg.Policy.Defaults.SecretScan.Classes, vault: s.cfg.Vault}
 		stdin, err := cmd.StdinPipe()
 		if err != nil {
 			return err
@@ -379,6 +392,15 @@ func (s *Stream) serveClient(w http.ResponseWriter, r *http.Request, body []byte
 	}
 	if len(out.forward) == 0 {
 		http.Error(w, "request was not answered", http.StatusBadGateway)
+		return
+	}
+	if s.cfg.UpstreamURL != "" && out.swap {
+		body, err := credentials.PostSwapped(r.Context(), s.cfg.Vault, s.cfg.UpstreamURL, r.Header, out.forward, true)
+		if err != nil {
+			http.Error(w, "upstream request failed", http.StatusBadGateway)
+			return
+		}
+		s.writeMessage(w, body, sse)
 		return
 	}
 	payload, status := s.roundTrip(r.Context(), out.idKey, out.forward)

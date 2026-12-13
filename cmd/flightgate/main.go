@@ -19,7 +19,7 @@ import (
 	"github.com/nileshmishra/flightgate/core/transport"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -66,16 +66,16 @@ func usage(w io.Writer) {
 	fmt.Fprintf(w, `flightgate %s
 local MCP policy firewall and replay debugger
 
-  flightgate proxy --policy policy.yaml [--db PATH] [--transport stdio|http] [--listen 127.0.0.1:8080] [--path /mcp] [--sse] [--audit-only] -- server-command [args...]
+  flightgate proxy --policy policy.yaml [--db PATH] [--transport stdio|http] [--listen 127.0.0.1:8080] [--path /mcp] [--sse] [--audit-only] [--upstream-url URL] -- server-command [args...]
   flightgate policy check --policy policy.yaml
-  flightgate policy test [--policy FILE] [--tool NAME --args JSON | --trace FILE | --last N] [--old-policy FILE]
+  flightgate policy test [--policy FILE] [--tool NAME --args JSON | --trace FILE | --last N] [--old-policy FILE] [--json]
   flightgate explain (--last | --last-denied | ID) [--json]
   flightgate approve [--db PATH] ID
   flightgate deny [--db PATH] ID
   flightgate trace [--session ID] [--tool NAME] [--decision ALLOW|DENY|APPROVE|REDACT]
   flightgate replay --session ID [--policy FILE] [--db PATH]
   flightgate replay demo-incident [--speed 1x] [--json] [--no-color]
-  flightgate wrap --policy FILE [--config PATH] [--all]
+  flightgate wrap --policy FILE [--config PATH] [--all] [--skip-check] [--force] [--scanner CMD]
   flightgate unwrap [--config PATH]
   flightgate version
 
@@ -84,6 +84,9 @@ Proxy mode writes MCP frames to stdout only. Logs go to stderr.
 }
 
 func cmdProxy(args []string, stderr io.Writer) int {
+	if proxyHelp(args) {
+		args = []string{"--help", "--", "true"}
+	}
 	flagArgs, cmd, ok := splitDash(args)
 	if !ok || len(cmd) == 0 {
 		fmt.Fprintln(stderr, "proxy requires -- and an upstream command")
@@ -98,6 +101,7 @@ func cmdProxy(args []string, stderr io.Writer) int {
 	mcpPath := fs.String("path", "/mcp", "HTTP path of the MCP endpoint")
 	sse := fs.Bool("sse", true, "enable GET SSE when --transport http")
 	auditOnly := fs.Bool("audit-only", false, "record decisions without blocking or redacting live traffic")
+	upstreamURL := fs.String("upstream-url", "", "optional remote MCP URL; placeholders are swapped only after allow or approve")
 	if err := fs.Parse(flagArgs); err != nil {
 		return 2
 	}
@@ -143,10 +147,11 @@ func cmdProxy(args []string, stderr io.Writer) int {
 	}
 	if *transportName == "http" {
 		err = proxy.ListenAndServe(ctx, proxy.HTTPConfig{
-			Config: cfg,
-			Listen: *listen,
-			Path:   *mcpPath,
-			SSE:    *sse,
+			Config:      cfg,
+			Listen:      *listen,
+			Path:        *mcpPath,
+			SSE:         *sse,
+			UpstreamURL: *upstreamURL,
 		})
 	} else {
 		cfg.ClientIn = os.Stdin
@@ -351,6 +356,18 @@ func defaultDB() string {
 		return "flightgate.db"
 	}
 	return filepath.Join(home, ".flightgate", "flightgate.db")
+}
+
+func proxyHelp(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "-h" || a == "-help" || a == "--help" {
+			return true
+		}
+	}
+	return false
 }
 
 func splitDash(args []string) (flags, cmd []string, ok bool) {

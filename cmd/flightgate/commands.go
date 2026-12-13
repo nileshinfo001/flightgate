@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/nileshmishra/flightgate/core/protocol"
 	"github.com/nileshmishra/flightgate/core/trace"
 	"github.com/nileshmishra/flightgate/core/wrap"
+	"github.com/nileshmishra/flightgate/internal/scanner"
 )
 
 func cmdExplain(args []string, stdout, stderr io.Writer) int {
@@ -178,6 +180,9 @@ func cmdWrap(args []string, stdout, stderr io.Writer) int {
 	config := fs.String("config", "", "MCP client config")
 	policyPath := fs.String("policy", "", "policy file")
 	all := fs.Bool("all", false, "wrap every server")
+	skip := fs.Bool("skip-check", false, "skip the static pre-wrap check")
+	force := fs.Bool("force", false, "rewrite the config even when high-severity findings exist")
+	scannerBin := fs.String("scanner", "", "external scanner command for local server paths")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -195,12 +200,60 @@ func cmdWrap(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
+	if !*skip {
+		if code := preWrap(path, *all, *force, *scannerBin, fs.Args(), stderr); code != 0 {
+			return code
+		}
+	}
 	if err := wrap.Wrap(path, pol, *all, fs.Args()); err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
 	fmt.Fprintf(stdout, "wrapped %s\n", path)
 	return 0
+}
+
+func preWrap(path string, all, force bool, scannerBin string, names []string, stderr io.Writer) int {
+	servers, err := wrap.Selected(path, all, names)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	base := filepath.Dir(path)
+	var dirs []string
+	seen := map[string]bool{}
+	var findings []scanner.Finding
+	for _, srv := range servers {
+		got, dir := scanner.Inspect(base, srv.Command, srv.Args)
+		findings = append(findings, got...)
+		if dir != "" && !seen[dir] {
+			seen[dir] = true
+			dirs = append(dirs, dir)
+		}
+	}
+	for _, f := range findings {
+		fmt.Fprintf(stderr, "check: %s %s: %s\n", f.Severity, f.File, f.Message)
+	}
+	if err := scanner.RunExternal(context.Background(), scannerBin, dirs, stderr); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if !scanner.HasHigh(findings) || force {
+		return 0
+	}
+	if !stdinTerminal() || !scanner.Confirm(os.Stdin, stderr) {
+		fmt.Fprintln(stderr, "wrap cancelled: high-severity findings; pass --force to rewrite the config")
+		return 1
+	}
+	return 0
+}
+
+func stdinTerminal() bool {
+	st, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return st.Mode()&os.ModeCharDevice != 0
 }
 
 func cmdUnwrap(args []string, stdout, stderr io.Writer) int {

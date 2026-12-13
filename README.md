@@ -13,6 +13,55 @@ FlightGate is a local, offline policy firewall and replay debugger for MCP and A
 - `flightgate wrap` points an MCP client config at the proxy. `unwrap` restores the file.
 - `--audit-only` records the decision that would have fired and lets the original call through.
 
+## Threat Model & Defense-in-Depth
+
+**What FlightGate Governs (Protocol Layer).** FlightGate sits inline on `stdio` and Streamable HTTP JSON-RPC traffic between the MCP client and the MCP server. It enforces deterministic `deny > approve > redact > allow` rules, velocity caps, and bidirectional secret redaction, and it writes an offline SQLite audit for replay. `--audit-only` is shadow mode: the would-be decision is stored and the original call is forwarded. `flightgate policy test` dry-runs those rules without calling a tool.
+
+**Explicit Trust Boundary (Out of Scope).** FlightGate operates at the MCP protocol layer. A child process or a direct network connection started inside an already-trusted MCP server runs below that JSON-RPC proxy. FlightGate does not see that process or that socket.
+
+**Recommended Defense-in-Depth.** Pair these intent and payload guardrails with an OS sandbox or egress control when the MCP server is an untrusted third-party `npx` or `uvx` process. On macOS that control is `seatbelt`. On Linux it is `bubblewrap`, `seccomp`, or eBPF.
+
+## Agent JSON
+
+`flightgate explain --json` and `flightgate policy test --json` write indented JSON to stdout. Warnings and other diagnostics stay on stderr.
+
+`explain --json` includes `decision`, `rule_id`, `tool_name`, `server_name`, `reason`, `redacted_args`, `blast_radius` (null when no preview ran), `suggested_fix`, and `timestamp`. For a deny, agents should run:
+
+```bash
+flightgate explain --last-denied --json
+```
+
+`policy test --json` includes `total`, `passed`, `failed`, and a `cases` array of `case_id`, `tool_name`, `expected`, `actual`, `passed`, and `rule_id`. Set `expect` on a trace call to compare against a known decision. `--fail-on-deny` and `--fail-on-approve` mark those decisions as failed.
+
+## Wrap check
+
+`flightgate wrap` reads local server files before it edits `mcp.json`. It does not execute them. High-severity findings (remote `curl | sh` / `wget | bash`, `Invoke-Expression`, base64 execution, `~/.ssh`, `~/.aws`, `.env`, or prompt-injection text in `SKILL.md` / `README.md`) require a `yes` confirmation, or `--force` when stdin is not a terminal. `--skip-check` bypasses the read. `--scanner repoguard` runs that command on local server directories and refuses to wrap when it exits non-zero. `npx` and `uvx` entries warn on `@latest` and on unpinned package names.
+
+## Credential placeholders
+
+This is not a TLS intercept. FlightGate does not create a CA. A `credentials` list gives each secret an id. On spawn, the child environment receives `fg_tok_<id>` instead of the value. After an `allow` or `approve`, a tool named in `tools` (or an HTTP header named in `header`) may have that placeholder swapped back to the real value in memory. Traces, `explain`, and stderr keep the placeholder.
+
+```yaml
+credentials:
+  - id: openai
+    env: OPENAI_API_KEY
+    file: .env
+    tools: [send_email]
+    header: Authorization
+```
+
+`--upstream-url` posts an allowed Streamable HTTP request at that URL with the same swap. The client uses the default trust store.
+
+## Blast radius
+
+Allow and redact calls do not run the preview. Approve and deny calls get at most two seconds. A filesystem tool reports size, git state, and how many workspace files name the target. A SQL `UPDATE` or `DELETE` becomes a read-only `SELECT COUNT(*)` that is rolled back when `blast.sql_dsn` or `FLIGHTGATE_SQL_DSN` is set. `DROP` and `ALTER` are not executed. HTTP targets are labeled `production`, `staging`, `local`, or `unknown`. The summary is printed on the approval line, stored in `audit_trace.blast_radius_json`, and returned as `blast_radius` from `explain --json`.
+
+```yaml
+blast:
+  workspace: .
+  sql_dsn: file:app.db?mode=ro
+```
+
 ## Build
 
 ```bash

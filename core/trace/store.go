@@ -101,6 +101,7 @@ type AuditRecord struct {
 	RuleName         string
 	MatchedCondition string
 	Reason           string
+	BlastRadiusJSON  string
 }
 
 // DecisionRow is one matching rule, or the default.
@@ -221,6 +222,12 @@ func (s *Store) Migrate() error {
 	}
 	if v < 2 {
 		if err := s.applyMigration(2, "0002_audit", "migrations/0002_audit.sql"); err != nil {
+			return err
+		}
+		v = 2
+	}
+	if v < 3 {
+		if err := s.applyMigration(3, "0003_blast", "migrations/0003_blast.sql"); err != nil {
 			return err
 		}
 	}
@@ -424,13 +431,13 @@ func (s *Store) Append(sessionID string, ev NewEvent) (int, error) {
 				id, session_id, event_seq, exchange_id, ts, tool_name, rule_evaluation,
 				policy_hash, policy_file, direction, original_payload, redacted_payload,
 				sent_payload, audit_only, is_replay, decision, rule_id, rule_name,
-				matched_condition, reason
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				matched_condition, reason, blast_radius_json
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			a.ID, a.SessionID, a.EventSeq, nullStr(a.ExchangeID), a.Timestamp, nullStr(a.ToolName),
 			nullStr(a.RuleEvaluation), nullStr(a.PolicyHash), nullStr(a.PolicyFile), nullStr(a.Direction),
 			nullStr(a.OriginalPayload), nullStr(a.RedactedPayload), nullStr(a.SentPayload),
 			boolInt(a.AuditOnly), boolInt(a.IsReplay), nullStr(a.Decision), nullStr(a.RuleID),
-			nullStr(a.RuleName), nullStr(a.MatchedCondition), nullStr(a.Reason),
+			nullStr(a.RuleName), nullStr(a.MatchedCondition), nullStr(a.Reason), nullStr(a.BlastRadiusJSON),
 		); err != nil {
 			_ = tx.Rollback()
 			return 0, err
@@ -632,7 +639,7 @@ const auditSelect = `
 	       COALESCE(direction, ''), COALESCE(original_payload, ''), COALESCE(redacted_payload, ''),
 	       COALESCE(sent_payload, ''), audit_only, is_replay, COALESCE(decision, ''),
 	       COALESCE(rule_id, ''), COALESCE(rule_name, ''), COALESCE(matched_condition, ''),
-	       COALESCE(reason, '')
+	       COALESCE(reason, ''), COALESCE(blast_radius_json, '')
 	FROM audit_trace`
 
 func scanAudit(sc interface{ Scan(...any) error }) (AuditRecord, error) {
@@ -643,6 +650,7 @@ func scanAudit(sc interface{ Scan(...any) error }) (AuditRecord, error) {
 		&a.RuleEvaluation, &a.PolicyHash, &a.PolicyFile, &a.Direction,
 		&a.OriginalPayload, &a.RedactedPayload, &a.SentPayload,
 		&auditOnly, &replay, &a.Decision, &a.RuleID, &a.RuleName, &a.MatchedCondition, &a.Reason,
+		&a.BlastRadiusJSON,
 	)
 	a.AuditOnly = auditOnly == 1
 	a.IsReplay = replay == 1
@@ -673,6 +681,21 @@ func (s *Store) FindAudits(exact, prefix string) ([]AuditRecord, error) {
 		return nil, err
 	}
 	return collectAudits(rows)
+}
+
+// ServerName returns the MCP server name recorded for a session.
+func (s *Store) ServerName(sessionID string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var name sql.NullString
+	err := s.db.QueryRow(`SELECT server_name FROM sessions WHERE id = ?`, sessionID).Scan(&name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return name.String, nil
 }
 
 // LatestAudit returns the newest tool-call row. denied limits the result to deny.
